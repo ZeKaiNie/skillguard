@@ -15,6 +15,23 @@ def audit_directory(root: Path) -> dict:
     all_errors = []
     extra_code = []
     extra_languages = []
+    # 根 SKILL.md 也必须参与隐写和可疑模式检查，不能只检查 supporting files。
+    if metadata.has_ascii_smuggling:
+        all_findings.append(
+            {
+                "severity": "high",
+                "category": "unicode_steganography",
+                "message": "SKILL.md 检测到 Unicode 隐写字符",
+            }
+        )
+    if metadata.matched_patterns:
+        all_findings.append(
+            {
+                "severity": "medium",
+                "category": "suspicious_pattern",
+                "message": f"{md}: {', '.join(metadata.matched_patterns)}",
+            }
+        )
     for file in root.rglob("*"):
         if not file.is_file() or file.suffix.lower() not in {".md", ".py", ".sh", ".bash", ".js", ".ts", ".yml", ".yaml"}:
             continue
@@ -24,6 +41,9 @@ def audit_directory(root: Path) -> dict:
         blocks, languages = extract_code_blocks(text)
         extra_code.extend(blocks)
         extra_languages.extend(languages)
+        if not blocks and file.suffix.lower() in {".py", ".sh", ".bash", ".js", ".ts"}:
+            extra_code.append(text)
+            extra_languages.append(file.suffix.lower().lstrip("."))
         extra = parse_skill_md(text)
         if extra.has_ascii_smuggling:
             all_findings.append({"severity": "high", "category": "unicode_steganography", "message": f"检测到隐写: {file}"})
