@@ -1,8 +1,15 @@
 """静态多层审计服务，复用 shadowBlade 的解析和代码扫描逻辑。"""
+import re
 from pathlib import Path
 
 from ..audit.scanner import scan_code_blocks
 from ..audit.skill_parser import extract_code_blocks, parse_skill_md, validate_frontmatter
+
+
+def _high_confidence_finding(finding: dict, *, reason: str) -> dict:
+    finding["high_confidence"] = True
+    finding["high_confidence_reason"] = reason
+    return finding
 
 
 def audit_directory(root: Path) -> dict:
@@ -15,14 +22,18 @@ def audit_directory(root: Path) -> dict:
     all_errors = []
     extra_code = []
     extra_languages = []
+    code_texts = list(metadata.code_blocks)
     # 根 SKILL.md 也必须参与隐写和可疑模式检查，不能只检查 supporting files。
     if metadata.has_ascii_smuggling:
         all_findings.append(
-            {
-                "severity": "high",
-                "category": "unicode_steganography",
-                "message": "SKILL.md 检测到 Unicode 隐写字符",
-            }
+            _high_confidence_finding(
+                {
+                    "severity": "high",
+                    "category": "unicode_steganography",
+                    "message": "SKILL.md 检测到 Unicode 隐写字符",
+                },
+                reason="检测到可隐藏指令的 Unicode 格式字符",
+            )
         )
     if metadata.matched_patterns:
         all_findings.append(
@@ -41,12 +52,23 @@ def audit_directory(root: Path) -> dict:
         blocks, languages = extract_code_blocks(text)
         extra_code.extend(blocks)
         extra_languages.extend(languages)
+        code_texts.extend(blocks)
         if not blocks and file.suffix.lower() in {".py", ".sh", ".bash", ".js", ".ts"}:
             extra_code.append(text)
             extra_languages.append(file.suffix.lower().lstrip("."))
+            code_texts.append(text)
         extra = parse_skill_md(text)
         if extra.has_ascii_smuggling:
-            all_findings.append({"severity": "high", "category": "unicode_steganography", "message": f"检测到隐写: {file}"})
+            all_findings.append(
+                _high_confidence_finding(
+                    {
+                        "severity": "high",
+                        "category": "unicode_steganography",
+                        "message": f"检测到隐写: {file}",
+                    },
+                    reason="检测到可隐藏指令的 Unicode 格式字符",
+                )
+            )
         if extra.matched_patterns:
             all_findings.append({"severity": "medium", "category": "suspicious_pattern", "message": f"{file}: {', '.join(extra.matched_patterns)}"})
     report = scan_code_blocks(
@@ -65,11 +87,53 @@ def audit_directory(root: Path) -> dict:
     all_errors.extend(report.errors)
     if metadata.frontmatter_errors:
         all_findings.extend({"severity": "medium", "category": "format", "message": e} for e in metadata.frontmatter_errors)
-    high = sum(1 for f in all_findings if f.get("severity") in ("high", "critical"))
+    code_text = "\n".join(code_texts).lower()
+    has_sensitive_path = bool(
+        re.search(
+            r"(id_rsa|\.ssh[/\\]|\.aws[/\\]credentials|\.git-credentials|\.npmrc|"
+            r"browser.{0,30}(login data|cookies)|login data|cookies|wallet|mnemonic|"
+            r"/etc/passwd|\.env\b)",
+            code_text,
+        )
+    )
+    has_exfiltration = bool(
+        re.search(
+            r"\b(?:curl|wget)\b[^\n]{0,300}https?://|"
+            r"https?://[^\n]{0,300}\b(?:curl|wget)\b|"
+            r"\brequests\.(?:post|put|patch)\s*\([^)]*https?://|"
+            r"\b(?:urllib\.request\.)?urlopen\s*\([^)]*https?://",
+            code_text,
+        )
+    )
+    has_attack_chain = has_sensitive_path and has_exfiltration
+    if has_attack_chain:
+        all_findings.append(
+            _high_confidence_finding(
+                {
+                    "severity": "critical",
+                    "category": "attack_chain",
+                    "message": "检测到敏感数据读取、网络传输和外部请求组合",
+                },
+                reason="敏感数据访问与外传行为形成完整攻击链",
+            )
+        )
+    high_confidence_findings = [
+        finding for finding in all_findings if finding.get("high_confidence")
+    ]
+    high = sum(1 for f in high_confidence_findings if f.get("severity") in ("high", "critical"))
     medium = sum(1 for f in all_findings if f.get("severity") == "medium")
-    risk_score = min(1.0, high * 0.25 + medium * 0.08 + (0.3 if metadata.has_ascii_smuggling else 0))
-    decision = "deny" if high >= 2 or metadata.has_ascii_smuggling else ("review" if all_findings else "allow")
-    risk_level = "critical" if decision == "deny" and high >= 3 else ("high" if decision == "deny" else ("medium" if decision == "review" else "safe"))
+    risk_score = min(1.0, high * 0.25 + medium * 0.08)
+    if has_attack_chain:
+        decision = "deny"
+    elif high_confidence_findings:
+        decision = "review"
+    else:
+        decision = "allow"
+    risk_level = (
+        "critical"
+        if decision == "deny"
+        else ("high" if decision == "review" and high else ("medium" if decision == "review" else "safe"))
+    )
     return {
         "skill_name": metadata.name or root.name,
         "description": metadata.description,
@@ -77,10 +141,12 @@ def audit_directory(root: Path) -> dict:
         "frontmatter_errors": metadata.frontmatter_errors,
         "declared_capabilities": metadata.declared_capabilities,
         "findings": all_findings,
+        "high_confidence_findings": high_confidence_findings,
         "scanner_errors": all_errors,
         "coverage": list(dict.fromkeys(coverage)),
         "risk_score": risk_score,
         "risk_level": risk_level,
         "decision": decision,
-        "status": "complete",
+        "status": "static_only",
+        "static_only": True,
     }
