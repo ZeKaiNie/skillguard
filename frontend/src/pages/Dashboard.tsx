@@ -182,7 +182,18 @@ function SkillRow({
         </div>
       </td>
       <td className="px-5 py-4">
-        <RiskBadge risk={skill.risk_level} />
+        <div className="flex items-center gap-2">
+          <RiskBadge risk={skill.risk_level} />
+          {skill.honeypot_triggered && (
+            <span
+              className="inline-flex items-center gap-1 text-[10px] text-rose-300"
+              title="最近一次深度审计命中蜜罐"
+            >
+              <span className="h-2 w-2 rounded-full bg-rose-400" />
+              蜜罐命中
+            </span>
+          )}
+        </div>
       </td>
       <td className="px-5 py-4">
         <Decision value={skill.decision} />

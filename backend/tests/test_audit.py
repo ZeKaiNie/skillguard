@@ -35,6 +35,24 @@ def test_audit_recursive_scripts(tmp_path: Path):
     assert report["skill_name"] == "demo-skill"
 
 
+def test_unavailable_scanners_do_not_make_benign_skill_review(tmp_path: Path):
+    root = tmp_path / "clean-skill"
+    root.mkdir()
+    (root / "SKILL.md").write_text(
+        "---\nname: clean-skill\ndescription: A clean skill.\n---\n"
+        "```python\nprint(1 + 2)\n```\n",
+        encoding="utf-8",
+    )
+
+    report = audit_directory(root)
+
+    assert report["findings"] == []
+    assert report["decision"] == "allow"
+    assert report["risk_level"] == "safe"
+    assert report["coverage"]
+    assert all("NOT_SCANNED" not in str(finding) for finding in report["findings"])
+
+
 def test_audit_root_and_supporting_file_threats(tmp_path: Path):
     root = tmp_path / "threat-skill"
     root.mkdir()

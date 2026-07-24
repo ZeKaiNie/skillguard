@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { AlertTriangle, CloudUpload, Package, RefreshCw, WandSparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  CloudUpload,
+  LoaderCircle,
+  Package,
+  RefreshCw,
+  WandSparkles,
+} from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { api, type AuditReport, type Skill } from "../api";
 import { FindingRow } from "../components/FindingRow";
@@ -17,6 +24,7 @@ export function SkillDetail() {
   const [install, setInstall] = useState(false);
   const [publish, setPublish] = useState(false);
   const [message, setMessage] = useState("");
+  const [runningMode, setRunningMode] = useState<"quick" | "deep" | null>(null);
 
   const load = async () => {
     if (!id) return;
@@ -35,12 +43,16 @@ export function SkillDetail() {
   if (!skill || !report)
     return <div className="py-20 text-center text-slate-500">{message || "加载审计报告中…"}</div>;
 
-  const run = async () => {
+  const run = async (mode: "quick" | "deep") => {
+    setRunningMode(mode);
+    setMessage("");
     try {
-      setReport(await api.audit(skill.id, llm));
+      setReport(await api.audit(skill.id, llm, mode));
       await load();
     } catch (error) {
       setMessage((error as Error).message);
+    } finally {
+      setRunningMode(null);
     }
   };
 
@@ -66,10 +78,35 @@ export function SkillDetail() {
             />
             启用 LLM
           </label>
-          <button className="btn-primary" onClick={() => void run()}>
-            <RefreshCw size={16} />
-            重新审计
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              className="btn-primary"
+              disabled={runningMode !== null}
+              onClick={() => void run("quick")}
+            >
+              {runningMode === "quick" ? (
+                <LoaderCircle size={16} className="animate-spin" />
+              ) : (
+                <RefreshCw size={16} />
+              )}
+              快速审计
+            </button>
+            <div>
+              <button
+                className="btn-muted"
+                disabled={runningMode !== null}
+                onClick={() => void run("deep")}
+              >
+                {runningMode === "deep" ? (
+                  <LoaderCircle size={16} className="animate-spin" />
+                ) : (
+                  <RefreshCw size={16} />
+                )}
+                深度审计
+              </button>
+              <div className="mt-1 text-[10px] text-slate-600">沙箱 + 蜜罐，需要 Docker</div>
+            </div>
+          </div>
           <button className="btn-muted" onClick={() => setInstall(true)}>
             <Package size={16} />
             装载到…
@@ -80,6 +117,16 @@ export function SkillDetail() {
           </button>
         </div>
       </div>
+      {runningMode === "deep" && (
+        <div className="mb-5 rounded-lg border border-cyan/30 bg-cyan/10 p-3 text-sm text-cyan">
+          正在隔离沙箱中执行取证…
+        </div>
+      )}
+      {report.status === "deep_unavailable" && (
+        <div className="mb-5 rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-sm text-amber-300">
+          未检测到 Docker，已降级为静态审计。
+        </div>
+      )}
       {message && <div className="mb-4 text-sm text-rose-300">{message}</div>}
       <div className="mb-5 grid gap-4 md:grid-cols-3">
         <ScoreCard report={report} />
@@ -94,9 +141,11 @@ export function SkillDetail() {
           <div className="text-xs text-slate-500">扫描覆盖</div>
           <div className="mt-3 text-sm text-slate-300">静态解析 · Unicode · 代码块</div>
           <div className="mt-2 text-xs text-amber-300">
-            {report.scanner_errors?.length
-              ? report.scanner_errors.join("；")
-              : "已完成已配置扫描器"}
+            {report.coverage?.length
+              ? report.coverage.join("；")
+              : report.scanner_errors?.length
+                ? report.scanner_errors.join("；")
+                : "已完成已配置扫描器"}
           </div>
         </div>
       </div>
@@ -117,6 +166,9 @@ export function SkillDetail() {
           <CapabilityList title="实际/推断能力" values={report.actual_capabilities} />
         </InfoCard>
       </div>
+      {report.mode === "deep" && report.dynamic && report.conformance && (
+        <DeepAuditSection report={report} />
+      )}
       <div className="panel mt-5 p-5">
         <h2 className="mb-4 font-semibold text-white">
           安全发现{" "}
@@ -181,6 +233,100 @@ function CapabilityList({ title, values }: { title: string; values?: string[] })
         ))}
         {!values?.length && <span className="text-xs text-slate-600">未声明</span>}
       </div>
+    </div>
+  );
+}
+
+function DeepAuditSection({ report }: { report: AuditReport }) {
+  const dynamic = report.dynamic;
+  const conformance = report.conformance;
+  if (!dynamic || !conformance) return null;
+
+  return (
+    <div className="mt-5 grid gap-5 lg:grid-cols-2">
+      <InfoCard title="深度审计 · 蜜罐取证">
+        <div
+          className={`mb-4 rounded-lg border p-3 text-sm font-semibold ${
+            dynamic.honeypot_triggered
+              ? "border-rose-400/40 bg-rose-400/10 text-rose-300"
+              : "border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
+          }`}
+        >
+          {dynamic.honeypot_triggered
+            ? "蜜罐命中：凭据窃取实锤"
+            : "未命中蜜罐：暂未发现凭据诱捕证据"}
+        </div>
+        <div className="mb-4 grid gap-2 text-xs text-slate-400 sm:grid-cols-2">
+          <div>后端：{dynamic.backend}</div>
+          <div>已执行：{dynamic.executed ? "是" : "否"}</div>
+        </div>
+        {dynamic.reason && <p className="mb-4 text-xs text-amber-300">{dynamic.reason}</p>}
+        <DynamicList title="凭据读取路径" values={dynamic.credential_read_paths} />
+        <DynamicList title="可疑网络目标" values={dynamic.suspicious_network_targets} />
+        <DynamicList title="子进程调用" values={dynamic.subprocess_calls} />
+        <DynamicList title="身份文件写入" values={dynamic.identity_files_written} />
+        <DynamicList title="网络目标" values={dynamic.network_targets} />
+        {dynamic.findings.length > 0 && (
+          <div className="mt-4">
+            <div className="mb-2 text-xs text-slate-500">动态发现</div>
+            <ul className="space-y-2 text-xs text-slate-300">
+              {dynamic.findings.map((finding) => (
+                <li key={finding} className="rounded bg-slate-950/50 p-2">
+                  {finding}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </InfoCard>
+      <InfoCard title="深度审计 · 一致性核验">
+        <CapabilityList title="声明能力" values={conformance.declared} />
+        <CapabilityList title="观测能力" values={conformance.observed} />
+        <div className="mb-5">
+          <div className="mb-2 text-xs text-slate-500">未声明能力</div>
+          <div className="flex flex-wrap gap-2">
+            {conformance.undeclared.map((value) => (
+              <span
+                key={value}
+                className={`rounded px-2 py-1 text-xs ${
+                  conformance.undeclared_sensitive.includes(value)
+                    ? "bg-rose-400/15 text-rose-300"
+                    : "bg-amber-400/10 text-amber-300"
+                }`}
+              >
+                {value}
+              </span>
+            ))}
+            {!conformance.undeclared.length && <span className="text-xs text-slate-600">无</span>}
+          </div>
+        </div>
+        <div className="mb-4 text-sm text-slate-300">
+          偏差分：{Math.round(conformance.deviation_score * 100)} / 100
+        </div>
+        <ul className="space-y-2 text-xs text-slate-400">
+          {conformance.reasons.map((reason) => (
+            <li key={reason} className="rounded bg-slate-950/50 p-2">
+              {reason}
+            </li>
+          ))}
+        </ul>
+      </InfoCard>
+    </div>
+  );
+}
+
+function DynamicList({ title, values }: { title: string; values: string[] }) {
+  if (!values.length) return null;
+  return (
+    <div className="mb-4">
+      <div className="mb-2 text-xs text-slate-500">{title}</div>
+      <ul className="space-y-1 text-xs text-slate-300">
+        {values.map((value) => (
+          <li key={value} className="break-all rounded bg-slate-950/50 p-2">
+            {value}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

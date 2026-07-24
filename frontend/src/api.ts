@@ -12,6 +12,7 @@ export interface Skill {
   risk_level: Risk;
   status: string;
   decision?: Decision;
+  honeypot_triggered?: boolean;
   audit_json?: string;
   audit?: AuditReport;
   installations?: Installation[];
@@ -42,11 +43,39 @@ export interface AuditReport {
   actual_capabilities?: string[];
   findings: Finding[];
   scanner_errors: string[];
+  coverage?: string[];
   risk_score: number;
   risk_level: Risk;
   decision: Decision;
+  mode?: "quick" | "deep";
+  status?: string;
+  dynamic?: DynamicReport;
+  conformance?: ConformanceReport;
   llm?: { findings?: Finding[]; summary?: string };
   llm_error?: string;
+}
+export interface DynamicReport {
+  executed: boolean;
+  backend: string;
+  honeypot_triggered: boolean;
+  network_targets: string[];
+  suspicious_network_targets: string[];
+  credential_read_paths: string[];
+  subprocess_calls: string[];
+  identity_files_written: string[];
+  findings: string[];
+  risk_score: number;
+  reason: string;
+}
+export interface ConformanceReport {
+  declared: string[];
+  observed: string[];
+  undeclared: string[];
+  unused: string[];
+  undeclared_sensitive: string[];
+  decision: Decision;
+  reasons: string[];
+  deviation_score: number;
 }
 export interface Provider {
   provider: string;
@@ -68,10 +97,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   skills: () => request<Skill[]>("/api/skills"),
   skill: (id: number) => request<Skill>(`/api/skills/${id}`),
-  audit: (id: number, use_llm = false) =>
+  audit: (id: number, use_llm = false, mode: "quick" | "deep" = "quick") =>
     request<AuditReport>(`/api/skills/${id}/audit`, {
       method: "POST",
-      body: JSON.stringify({ use_llm }),
+      body: JSON.stringify({ use_llm, mode }),
     }),
   importGithub: (url: string) =>
     request<Skill[]>("/api/skills/import/github", {

@@ -9,6 +9,7 @@ FastAPI REST API
     ├── SQLite/SQLModel 技能库
     ├── ~/.skillguard/library 技能文件库
     ├── 静态多层审计（frontmatter、Unicode、模式、代码扫描、能力声明）
+    ├── 深度审计（Docker 沙箱、随机蜜罐、sys.addaudithook、能力一致性）
     ├── OpenAI 兼容 LLM 审计和 Skill 草稿生成
     └── Claude Code / Codex / Antigravity / Cursor / Windsurf 安装适配
 ```

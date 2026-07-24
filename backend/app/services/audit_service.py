@@ -53,7 +53,15 @@ def audit_directory(root: Path) -> dict:
         metadata.code_blocks + extra_code,
         metadata.code_language + extra_languages,
     )
-    all_findings.extend([f.__dict__ for f in report.findings])
+    scan_findings = [f.__dict__ for f in report.findings]
+    coverage: list[str] = []
+    for finding in scan_findings:
+        if finding.get("status") == "not scanned" or finding.get("rule_id") == "NOT_SCANNED":
+            coverage.append(
+                f"{finding.get('tool', 'scanner')}: {finding.get('message', '未执行')}"
+            )
+        else:
+            all_findings.append(finding)
     all_errors.extend(report.errors)
     if metadata.frontmatter_errors:
         all_findings.extend({"severity": "medium", "category": "format", "message": e} for e in metadata.frontmatter_errors)
@@ -70,6 +78,7 @@ def audit_directory(root: Path) -> dict:
         "declared_capabilities": metadata.declared_capabilities,
         "findings": all_findings,
         "scanner_errors": all_errors,
+        "coverage": list(dict.fromkeys(coverage)),
         "risk_score": risk_score,
         "risk_level": risk_level,
         "decision": decision,

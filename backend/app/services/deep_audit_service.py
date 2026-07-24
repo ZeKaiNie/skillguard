@@ -1,0 +1,146 @@
+"""深度审计服务：沙箱执行、蜜罐取证和声明-观测一致性核验。"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from ..audit.capabilities import declared_from_skill_md
+from ..audit.conformance import verify_conformance
+from ..audit.dynamic.models import DynamicAuditResult
+from ..audit.dynamic.pipeline import audit_dynamic
+from ..audit.dynamic.sandbox import is_docker_available
+from ..audit.skill_parser import extract_code_blocks, parse_skill_md
+from .audit_service import audit_directory
+
+
+def _collect_code(root: Path) -> tuple[list[str], list[str]]:
+    """收集 SKILL.md 代码块和 supporting Python 文件。"""
+    blocks: list[str] = []
+    languages: list[str] = []
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if suffix == ".md":
+            found_blocks, found_languages = extract_code_blocks(text)
+            blocks.extend(found_blocks)
+            languages.extend(found_languages)
+        elif suffix == ".py":
+            blocks.append(text)
+            languages.append("python")
+    return blocks, languages
+
+
+def _collect_declared_capabilities(root: Path) -> list[str]:
+    """只从代码块之外提取声明，避免把代码行为误当成技能声明。"""
+    skill_md = root / "SKILL.md"
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    declaration_text = re.sub(r"```(?:\w*)\n.*?```", "", text, flags=re.DOTALL)
+    metadata = parse_skill_md(declaration_text)
+    capabilities = declared_from_skill_md(
+        declaration_text,
+        metadata.declared_capabilities,
+    )
+    return sorted(capability.value for capability in capabilities)
+
+
+def _dynamic_dict(result: DynamicAuditResult) -> dict:
+    """将动态 dataclass 转成稳定的 API JSON 结构。"""
+    return {
+        "executed": result.executed,
+        "backend": result.backend,
+        "honeypot_triggered": result.honeypot_triggered,
+        "network_targets": result.network_targets,
+        "suspicious_network_targets": result.suspicious_network_targets,
+        "credential_read_paths": result.credential_read_paths,
+        "subprocess_calls": result.subprocess_calls,
+        "identity_files_written": result.identity_files_written,
+        "findings": result.finding_texts,
+        "risk_score": result.risk_score,
+        "reason": result.reason,
+        "timed_out": result.timed_out,
+    }
+
+
+def _strictest(*decisions: str) -> str:
+    rank = {"allow": 0, "review": 1, "deny": 2}
+    return max(decisions, key=lambda item: rank.get(item, 1))
+
+
+def _strictest_risk_level(*levels: str) -> str:
+    """保留静态报告中的 critical，不因动态融合而降级。"""
+    rank = {"safe": 0, "low": 1, "medium": 2, "high": 3, "critical": 4, "unknown": -1}
+    return max(levels, key=lambda item: rank.get(item, -1))
+
+
+def deep_audit_directory(root: Path, allow_unsafe_subprocess: bool = False) -> dict:
+    """执行深度审计；Docker 不可用时默认安全降级，不运行宿主机子进程。"""
+    report = audit_directory(root)
+    code_blocks, code_languages = _collect_code(root)
+
+    if is_docker_available():
+        backend = "docker"
+    elif allow_unsafe_subprocess:
+        backend = "subprocess"
+    else:
+        reason = "未检测到 Docker，深度审计不可用（可在信任环境显式开启子进程兜底）"
+        report.update(
+            {
+                "mode": "deep",
+                "status": "deep_unavailable",
+                "dynamic": {
+                    "executed": False,
+                    "backend": "none",
+                    "honeypot_triggered": False,
+                    "network_targets": [],
+                    "suspicious_network_targets": [],
+                    "credential_read_paths": [],
+                    "subprocess_calls": [],
+                    "identity_files_written": [],
+                    "findings": [],
+                    "risk_score": 0.0,
+                    "reason": reason,
+                },
+                "conformance": None,
+            }
+        )
+        return report
+
+    dynamic_result = audit_dynamic(
+        code_blocks,
+        code_languages,
+        backend=backend,
+        allow_unsafe_subprocess=allow_unsafe_subprocess,
+    )
+    conformance = verify_conformance(
+        _collect_declared_capabilities(root),
+        dynamic_result,
+    )
+    dynamic_decision = (
+        "deny"
+        if dynamic_result.honeypot_triggered or dynamic_result.risk_score >= 0.6
+        else ("review" if dynamic_result.risk_score >= 0.25 else "allow")
+    )
+    decision = _strictest(report["decision"], conformance.decision, dynamic_decision)
+    risk_score = max(report["risk_score"], dynamic_result.risk_score, conformance.deviation_score)
+    if decision == "deny":
+        fused_level = "critical" if dynamic_result.honeypot_triggered else "high"
+    elif decision == "review":
+        fused_level = "medium"
+    else:
+        fused_level = "safe"
+    risk_level = _strictest_risk_level(report["risk_level"], fused_level)
+
+    report.update(
+        {
+            "mode": "deep",
+            "status": "complete" if dynamic_result.executed else "deep_unavailable",
+            "dynamic": _dynamic_dict(dynamic_result),
+            "conformance": conformance.model_dump(),
+            "decision": decision,
+            "risk_score": min(1.0, risk_score),
+            "risk_level": risk_level,
+        }
+    )
+    return report

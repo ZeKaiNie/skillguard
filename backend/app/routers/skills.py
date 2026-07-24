@@ -10,11 +10,13 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import Session, select
+from starlette.concurrency import run_in_threadpool
 
 from ..core.config import ensure_library, load_settings
 from ..core.db import get_session
 from ..models.db import Installation, Skill
 from ..services.audit_service import audit_directory
+from ..services.deep_audit_service import deep_audit_directory
 from ..services.importer import import_github, import_local
 from ..services.llm import generate_json
 from ..services.providers import provider_paths
@@ -32,6 +34,8 @@ class LocalImport(BaseModel):
 
 class AuditRequest(BaseModel):
     use_llm: bool = False
+    mode: str = "quick"
+    allow_unsafe_subprocess: bool = False
 
 
 class InstallRequest(BaseModel):
@@ -84,6 +88,9 @@ def list_skills(session: Session = Depends(get_session)):
             "created_at": skill.created_at,
             "updated_at": skill.updated_at,
             "decision": json.loads(skill.audit_json or "{}").get("decision"),
+            "honeypot_triggered": json.loads(skill.audit_json or "{}")
+            .get("dynamic", {})
+            .get("honeypot_triggered", False),
             "installations": [
                 item.model_dump()
                 for item in session.exec(
@@ -131,7 +138,17 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
     skill = session.get(Skill, skill_id)
     if not skill:
         raise HTTPException(404, "技能不存在")
-    report = audit_directory(Path(skill.local_path))
+    request = body or AuditRequest()
+    if request.mode not in {"quick", "deep"}:
+        raise HTTPException(400, "mode 必须是 quick 或 deep")
+    if request.mode == "deep":
+        report = await run_in_threadpool(
+            deep_audit_directory,
+            Path(skill.local_path),
+            request.allow_unsafe_subprocess,
+        )
+    else:
+        report = audit_directory(Path(skill.local_path))
     if body and body.use_llm:
         try:
             prompt = "审计以下 Agent Skill，输出 JSON：{findings:[{category,severity,evidence}],summary:string}。\n" + json.dumps(report, ensure_ascii=False)
