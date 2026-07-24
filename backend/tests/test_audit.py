@@ -71,8 +71,8 @@ def test_audit_root_and_supporting_file_threats(tmp_path: Path):
 
     report = audit_directory(root)
 
-    assert report["decision"] == "deny"
-    assert report["risk_level"] in {"high", "critical"}
+    assert report["decision"] == "review"
+    assert report["risk_level"] == "high"
     categories = {finding.get("category") for finding in report["findings"]}
     assert "unicode_steganography" in categories
     assert "suspicious_pattern" in categories

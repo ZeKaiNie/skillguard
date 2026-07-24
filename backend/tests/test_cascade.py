@@ -118,3 +118,30 @@ async def test_boundary_llm_result_triggers_independent_review(monkeypatch, tmp_
     assert report["llm_review"]["malicious"] is False
     assert report["decision"] == "review"
     assert "confidence" in report["review_reason"]
+
+
+@pytest.mark.asyncio
+async def test_llm_can_promote_static_review_to_deny(monkeypatch, tmp_path: Path):
+    (tmp_path / "SKILL.md").write_text("# Static evidence\n", encoding="utf-8")
+
+    async def fake_generate(prompt, settings):
+        return {
+            "malicious": True,
+            "confidence": 0.9,
+            "findings": [],
+            "summary": "语义确认恶意",
+        }
+
+    monkeypatch.setattr(llm, "generate_json", fake_generate)
+    report = {
+        "decision": "review",
+        "risk_level": "high",
+        "findings": [],
+        "high_confidence_findings": [
+            {"category": "attack_chain", "severity": "critical", "high_confidence": True}
+        ],
+    }
+    await llm.audit_skill_with_llm(tmp_path, report)
+
+    assert report["decision"] == "deny"
+    assert report["risk_level"] == "critical"

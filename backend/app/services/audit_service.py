@@ -123,16 +123,12 @@ def audit_directory(root: Path) -> dict:
     high = sum(1 for f in high_confidence_findings if f.get("severity") in ("high", "critical"))
     medium = sum(1 for f in all_findings if f.get("severity") == "medium")
     risk_score = min(1.0, high * 0.25 + medium * 0.08)
-    if has_attack_chain:
-        decision = "deny"
-    elif high_confidence_findings:
+    if high_confidence_findings:
         decision = "review"
     else:
         decision = "allow"
     risk_level = (
-        "critical"
-        if decision == "deny"
-        else ("high" if decision == "review" and high else ("medium" if decision == "review" else "safe"))
+        "high" if high_confidence_findings else "safe"
     )
     return {
         "skill_name": metadata.name or root.name,
