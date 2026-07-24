@@ -18,7 +18,7 @@ from ..models.db import Installation, Skill
 from ..services.audit_service import audit_directory
 from ..services.deep_audit_service import deep_audit_directory
 from ..services.importer import import_github, import_local
-from ..services.llm import generate_json
+from ..services.llm import audit_skill_with_llm, generate_json
 from ..services.providers import provider_paths
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
@@ -151,9 +151,7 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
         report = audit_directory(Path(skill.local_path))
     if body and body.use_llm:
         try:
-            prompt = "审计以下 Agent Skill，输出 JSON：{findings:[{category,severity,evidence}],summary:string}。\n" + json.dumps(report, ensure_ascii=False)
-            report["llm"] = await generate_json(prompt, load_settings())
-            report["findings"].extend(report["llm"].get("findings", []))
+            await audit_skill_with_llm(Path(skill.local_path), report)
         except Exception as exc:
             report["llm_error"] = str(exc)
     skill.audit_json = json.dumps(report, ensure_ascii=False)
