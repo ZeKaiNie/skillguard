@@ -132,7 +132,7 @@ export interface Provider {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetch(`${API_BASE}${path}`, {
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
   });
@@ -142,6 +142,20 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     );
   return response.json();
 }
+
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  (window.location.protocol === "tauri:" ||
+  window.location.protocol === "asset:" ||
+  window.location.hostname === "tauri.localhost"
+    ? "http://127.0.0.1:8000"
+    : "");
+
+export interface SystemStatus {
+  docker_available: boolean;
+  llm_configured: boolean;
+}
+
 export const api = {
   skills: () => request<Skill[]>("/api/skills"),
   skill: (id: number) => request<Skill>(`/api/skills/${id}`),
@@ -177,4 +191,5 @@ export const api = {
     request<object>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
   publish: (id: number, body: object) =>
     request<object>(`/api/skills/${id}/publish`, { method: "POST", body: JSON.stringify(body) }),
+  systemStatus: () => request<SystemStatus>("/api/system/status"),
 };

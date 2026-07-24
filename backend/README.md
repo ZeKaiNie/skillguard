@@ -18,6 +18,7 @@ uv run uvicorn app.main:app --app-dir backend --reload
 ## API
 
 - `GET /api/health`：健康检查
+- `GET /api/system/status`：Docker 与 LLM 配置状态
 - `GET /api/skills`：技能列表
 - `POST /api/skills/import/github`：导入 GitHub 仓库、tree 子目录或 raw SKILL.md
 - `POST /api/skills/import/local`：导入本地技能目录

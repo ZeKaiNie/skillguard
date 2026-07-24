@@ -14,6 +14,27 @@ def test_health_and_cors():
     assert response.json()["status"] == "ok"
     assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
 
+    with TestClient(app) as client:
+        desktop_response = client.get(
+            "/api/health",
+            headers={"Origin": "http://tauri.localhost"},
+        )
+    assert desktop_response.headers["access-control-allow-origin"] == "http://tauri.localhost"
+
+
+def test_system_status(monkeypatch):
+    monkeypatch.setattr("app.routers.system.is_docker_available", lambda: True)
+    monkeypatch.setattr(
+        "app.routers.system.load_settings",
+        lambda: LLMSettings(api_key="configured"),
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/api/system/status")
+
+    assert response.status_code == 200
+    assert response.json() == {"docker_available": True, "llm_configured": True}
+
 
 def test_skill_detail_and_delete_return_not_found():
     with TestClient(app) as client:

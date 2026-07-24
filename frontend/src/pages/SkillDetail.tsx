@@ -24,6 +24,7 @@ export function SkillDetail() {
   const [install, setInstall] = useState(false);
   const [publish, setPublish] = useState(false);
   const [message, setMessage] = useState("");
+  const [dockerAvailable, setDockerAvailable] = useState<boolean | null>(null);
   const [runningMode, setRunningMode] = useState<"quick" | "deep" | null>(null);
 
   const load = async () => {
@@ -40,12 +41,22 @@ export function SkillDetail() {
   useEffect(() => {
     void load();
   }, [id]);
+
+  useEffect(() => {
+    void api
+      .systemStatus()
+      .then((status) => setDockerAvailable(status.docker_available))
+      .catch(() => setDockerAvailable(null));
+  }, []);
   if (!skill || !report)
     return <div className="py-20 text-center text-slate-500">{message || "加载审计报告中…"}</div>;
 
   const run = async (mode: "quick" | "deep") => {
-    setRunningMode(mode);
     setMessage("");
+    if (mode === "deep" && dockerAvailable === false) {
+      setMessage("Docker 当前不可用，深度代码沙箱将跳过；agent-sim 仍可运行。");
+    }
+    setRunningMode(mode);
     try {
       setReport(await api.audit(skill.id, llm, mode));
       await load();

@@ -10,11 +10,18 @@ from .core.db import init_db
 from .routers.providers import router as providers_router
 from .routers.settings import router as settings_router
 from .routers.skills import router as skills_router
+from .routers.system import router as system_router
 
 app = FastAPI(title="SkillGuard", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -22,6 +29,7 @@ app.add_middleware(
 app.include_router(skills_router)
 app.include_router(settings_router)
 app.include_router(providers_router)
+app.include_router(system_router)
 
 
 @app.on_event("startup")

@@ -1,5 +1,15 @@
-import { Activity, Bot, LayoutDashboard, Settings, Shield, WandSparkles } from "lucide-react";
+import {
+  Activity,
+  Bot,
+  CircleAlert,
+  LayoutDashboard,
+  Settings,
+  Shield,
+  WandSparkles,
+} from "lucide-react";
+import { useEffect, useState } from "react";
 import { Link, NavLink, Route, Routes } from "react-router-dom";
+import { api, type SystemStatus } from "./api";
 import { Agents } from "./pages/Agents";
 import { Dashboard } from "./pages/Dashboard";
 import { Generate } from "./pages/Generate";
@@ -15,6 +25,15 @@ const links = [
 
 /** 页面骨架只负责导航，具体业务代码放在 pages 和 components 中。 */
 function Layout() {
+  const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
+
+  useEffect(() => {
+    void api
+      .systemStatus()
+      .then(setSystemStatus)
+      .catch(() => setSystemStatus(null));
+  }, []);
+
   return (
     <div className="min-h-screen bg-[radial-gradient(circle_at_80%_0%,#103047_0,transparent_30%),#07111f]">
       <aside className="fixed inset-y-0 left-0 hidden w-64 border-r border-line bg-ink/90 px-5 py-6 md:block">
@@ -63,6 +82,29 @@ function Layout() {
           <div className="flex items-center gap-3 text-xs text-slate-500">
             <span className="h-2 w-2 rounded-full bg-emerald-400" />
             本地模式
+            {systemStatus && (
+              <>
+                <span
+                  className={`rounded-full border px-2 py-1 ${
+                    systemStatus.docker_available
+                      ? "border-emerald-400/30 text-emerald-300"
+                      : "border-amber-400/30 text-amber-300"
+                  }`}
+                >
+                  Docker {systemStatus.docker_available ? "可用" : "不可用"}
+                </span>
+                <span
+                  className={`rounded-full border px-2 py-1 ${
+                    systemStatus.llm_configured
+                      ? "border-emerald-400/30 text-emerald-300"
+                      : "border-slate-400/30 text-slate-500"
+                  }`}
+                >
+                  LLM {systemStatus.llm_configured ? "已配置" : "未配置"}
+                </span>
+              </>
+            )}
+            {!systemStatus && <CircleAlert size={14} className="text-amber-300" />}
           </div>
         </header>
         <div className="p-5 md:p-8">
