@@ -16,6 +16,9 @@ class Skill(SQLModel, table=True):
     source_url: str = ""
     commit_sha: str = ""
     content_hash: str = ""
+    skill_md_hash: str = ""
+    file_hashes_json: str = "{}"
+    content_changed: bool = False
     local_path: str
     risk_level: str = "unknown"
     status: str = "active"  # active / draft / approved

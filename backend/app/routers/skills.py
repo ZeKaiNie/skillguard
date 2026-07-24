@@ -16,6 +16,11 @@ from ..core.config import ensure_library, load_settings
 from ..core.db import get_session
 from ..models.db import Installation, Skill
 from ..services.audit_service import audit_directory
+from ..services.content_fingerprint import (
+    audit_cache_matches,
+    changed_files,
+    compute_content_fingerprint,
+)
 from ..services.deep_audit_service import deep_audit_directory
 from ..services.importer import import_github, import_local
 from ..services.llm import audit_skill_with_llm, generate_json
@@ -36,6 +41,7 @@ class AuditRequest(BaseModel):
     use_llm: bool = False
     mode: str = "quick"
     allow_unsafe_subprocess: bool = False
+    force: bool = False
 
 
 class InstallRequest(BaseModel):
@@ -59,10 +65,45 @@ def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
     saved = []
     for item in items:
         audit = item["audit"]
-        obj = Skill(name=item["name"], description=audit.get("description", item.get("description", "")),
-                    source_url=item.get("source_url", ""), commit_sha=item.get("commit_sha", ""),
-                    content_hash=item["content_hash"], local_path=item["local_path"],
-                    risk_level=audit.get("risk_level", "unknown"), audit_json=json.dumps(audit, ensure_ascii=False))
+        source_url = item.get("source_url", "")
+        existing = session.exec(
+            select(Skill).where(Skill.name == item["name"], Skill.source_url == source_url)
+        ).first()
+        previous_files = existing.file_hashes_json if existing else "{}"
+        content_changed_flag = bool(existing and existing.content_hash != item["content_hash"])
+        if content_changed_flag:
+            changed = changed_files(previous_files, {"file_hashes": item.get("file_hashes", {})})
+            audit["content_changed"] = True
+            audit["changed_files"] = changed
+        else:
+            audit.setdefault("content_changed", False)
+            audit.setdefault("changed_files", [])
+        if existing:
+            existing.description = audit.get("description", item.get("description", ""))
+            existing.commit_sha = item.get("commit_sha", "")
+            existing.content_hash = item["content_hash"]
+            existing.skill_md_hash = item.get("skill_md_hash", "")
+            existing.file_hashes_json = json.dumps(item.get("file_hashes", {}), ensure_ascii=False)
+            existing.content_changed = content_changed_flag
+            existing.local_path = item["local_path"]
+            existing.risk_level = audit.get("risk_level", "unknown")
+            existing.audit_json = json.dumps(audit, ensure_ascii=False)
+            existing.updated_at = datetime.now(timezone.utc)
+            obj = existing
+        else:
+            obj = Skill(
+                name=item["name"],
+                description=audit.get("description", item.get("description", "")),
+                source_url=source_url,
+                commit_sha=item.get("commit_sha", ""),
+                content_hash=item["content_hash"],
+                skill_md_hash=item.get("skill_md_hash", ""),
+                file_hashes_json=json.dumps(item.get("file_hashes", {}), ensure_ascii=False),
+                content_changed=False,
+                local_path=item["local_path"],
+                risk_level=audit.get("risk_level", "unknown"),
+                audit_json=json.dumps(audit, ensure_ascii=False),
+            )
         session.add(obj)
         saved.append(obj)
     session.commit()
@@ -82,6 +123,8 @@ def list_skills(session: Session = Depends(get_session)):
             "source_url": skill.source_url,
             "commit_sha": skill.commit_sha,
             "content_hash": skill.content_hash,
+            "skill_md_hash": skill.skill_md_hash,
+            "content_changed": skill.content_changed,
             "local_path": skill.local_path,
             "risk_level": skill.risk_level,
             "status": skill.status,
@@ -141,6 +184,21 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
     request = body or AuditRequest()
     if request.mode not in {"quick", "deep"}:
         raise HTTPException(400, "mode 必须是 quick 或 deep")
+    fingerprint = compute_content_fingerprint(Path(skill.local_path))
+    content_changed = bool(skill.content_hash and skill.content_hash != fingerprint["content_hash"])
+    current_changed_files = (
+        changed_files(skill.file_hashes_json, fingerprint) if content_changed else []
+    )
+    cached = json.loads(skill.audit_json or "{}")
+    cache_matches = audit_cache_matches(
+        cached,
+        fingerprint,
+        mode=request.mode,
+        use_llm=request.use_llm,
+        force=request.force,
+    )
+    if cache_matches:
+        return {**cached, "cache_hit": True}
     if request.mode == "deep":
         report = await run_in_threadpool(
             deep_audit_directory,
@@ -149,11 +207,30 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
         )
     else:
         report = audit_directory(Path(skill.local_path))
-    if body and body.use_llm:
+    if request.use_llm:
         try:
             await audit_skill_with_llm(Path(skill.local_path), report)
+            if request.mode == "quick":
+                report["status"] = "complete"
         except Exception as exc:
             report["llm_error"] = str(exc)
+    report["content_hash"] = fingerprint["content_hash"]
+    report["skill_md_hash"] = fingerprint["skill_md_hash"]
+    report["file_hashes"] = fingerprint["file_hashes"]
+    report["content_fingerprint"] = {
+        "skill_md": fingerprint["skill_md_hash"],
+        "files": fingerprint["file_hashes"],
+        "tree": fingerprint["tree_hash"],
+    }
+    report["mode"] = request.mode
+    report["llm_enabled"] = request.use_llm
+    report["cache_hit"] = False
+    report["content_changed"] = content_changed or skill.content_changed
+    report["changed_files"] = current_changed_files or cached.get("changed_files", [])
+    skill.content_hash = fingerprint["content_hash"]
+    skill.skill_md_hash = fingerprint["skill_md_hash"]
+    skill.file_hashes_json = json.dumps(fingerprint["file_hashes"], ensure_ascii=False)
+    skill.content_changed = content_changed or skill.content_changed
     skill.audit_json = json.dumps(report, ensure_ascii=False)
     skill.risk_level = report["risk_level"]
     skill.updated_at = datetime.now(timezone.utc)

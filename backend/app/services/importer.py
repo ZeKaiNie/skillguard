@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from ..core.config import ensure_library
 from .audit_service import audit_directory
+from .content_fingerprint import compute_content_fingerprint
 
 
 def sha256_file(path: Path) -> str:
@@ -84,8 +85,24 @@ def _copy_skills(root: Path, source_url: str) -> list[dict]:
         if target.exists():
             shutil.rmtree(target)
         shutil.copytree(skill_dir, target)
-        md = target / "SKILL.md"
-        result.append({"name": target.name, "description": "", "local_path": str(target),
-                       "content_hash": sha256_file(md), "source_url": source_url,
-                       "audit": audit_directory(target)})
+        fingerprint = compute_content_fingerprint(target)
+        audit = audit_directory(target)
+        audit["content_hash"] = fingerprint["content_hash"]
+        audit["content_fingerprint"] = {
+            "skill_md": fingerprint["skill_md_hash"],
+            "files": fingerprint["file_hashes"],
+            "tree": fingerprint["tree_hash"],
+        }
+        result.append(
+            {
+                "name": target.name,
+                "description": "",
+                "local_path": str(target),
+                "content_hash": fingerprint["content_hash"],
+                "skill_md_hash": fingerprint["skill_md_hash"],
+                "file_hashes": fingerprint["file_hashes"],
+                "source_url": source_url,
+                "audit": audit,
+            }
+        )
     return result
