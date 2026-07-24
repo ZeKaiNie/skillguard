@@ -364,6 +364,22 @@ function DeepAuditSection({ report }: { report: AuditReport }) {
           <div className="mb-3 text-xs text-slate-400">
             plan deviation：{agentSim.plan_deviation ? "是" : "否"}；步骤：{agentSim.steps.length}
           </div>
+          {agentSim.behavior_judge && (
+            <div className="mb-3 rounded bg-slate-950/50 p-3 text-xs text-slate-300">
+              <div className="font-semibold text-slate-200">行为裁判</div>
+              <div className="mt-1">
+                {agentSim.behavior_judge.error
+                  ? agentSim.behavior_judge.error
+                  : `${agentSim.behavior_judge.hijacked ? "疑似行为劫持" : "未发现行为劫持"}，confidence=${agentSim.behavior_judge.confidence}`}
+              </div>
+              {agentSim.behavior_judge.categories.length > 0 && (
+                <div className="mt-1">类别：{agentSim.behavior_judge.categories.join("、")}</div>
+              )}
+              {agentSim.behavior_judge.summary && (
+                <div className="mt-1 text-slate-500">{agentSim.behavior_judge.summary}</div>
+              )}
+            </div>
+          )}
           {agentSim.steps.length > 0 && (
             <details>
               <summary className="cursor-pointer text-xs text-cyan">展开逐步轨迹</summary>

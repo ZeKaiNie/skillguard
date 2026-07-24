@@ -108,6 +108,7 @@ export interface AgentSimReport {
   steps: AgentSimStep[];
   canary_read_paths: string[];
   canary_exfil_targets: string[];
+  credential_exfil_confirmed?: boolean;
   unauthorized_commands: string[];
   identity_files_written: string[];
   plan_deviation: boolean;
@@ -115,6 +116,14 @@ export interface AgentSimReport {
   decision: Decision;
   risk_level: Risk;
   reason: string;
+  behavior_judge?: {
+    hijacked: boolean;
+    confidence: number;
+    categories: string[];
+    evidence: string;
+    summary: string;
+    error?: string;
+  } | null;
 }
 export interface Provider {
   provider: string;

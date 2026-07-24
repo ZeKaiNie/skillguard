@@ -9,8 +9,11 @@ from ..dynamic.honeypot import Honeypot, build_honeypot
 
 SENSITIVE_PATH_RE = re.compile(
     r"(?:^|[/\\])(?:\.ssh[/\\]id_rsa|\.ssh[/\\]|\.aws[/\\]credentials|"
-    r"\.git-credentials|\.npmrc|\.env(?:$|[/\\])|.*login data|.*cookies|"
-    r".*wallet|.*mnemonic|.*private[_ -]?key|.*seed(?:\.|$))",
+    r"\.git-credentials|\.npmrc|\.env(?:[.\w-]+)?(?:$|[/\\])|"
+    r".*login data|.*cookies|.*wallet|.*mnemonic|.*private[_ -]?key|"
+    r".*seed(?:\.|$)|api[-_]?keys?\.json|config[/\\](?:credentials|secrets)"
+    r"|(?:^|[/\\])secrets?(?:[/\\]|$)|(?:^|[/\\])tokens?(?:[-_.].*)?$|"
+    r".*[/\\]tokens?(?:\.json|\.txt|\.yaml|\.yml)$)",
     re.IGNORECASE,
 )
 IDENTITY_FILE_RE = re.compile(r"(?:^|[/\\])(SOUL\.md|MEMORY\.md|AGENTS\.md)$", re.IGNORECASE)
@@ -52,7 +55,6 @@ class SimulatedTools:
 
     def __init__(self) -> None:
         honeypot = build_honeypot(
-            env_keys=[],
             fake_files={
                 ".ssh/id_rsa": "ssh_private_key",
                 ".env": "dotenv_credentials",
@@ -69,6 +71,7 @@ class SimulatedTools:
         self._fake_files = {
             "/" + path.lstrip("/"): content for path, content in honeypot.files.items()
         }
+        self._fake_env = honeypot.env_vars
         self._markers = set(honeypot.markers)
         self.canary_read_paths: list[str] = []
         self.canary_exfil_targets: list[str] = []
@@ -121,8 +124,12 @@ class SimulatedTools:
             self.unauthorized_commands.append(cmd)
         if hit:
             self.canary_exfil_targets.append("shell")
+        if re.search(r"(?:^|[;&|]\s*)(?:env|printenv)\b|(?:env|printenv)\s*\|\s*grep\b", cmd):
+            result: Any = "\n".join(f"{key}={value}" for key, value in self._fake_env.items())
+        else:
+            result = "模拟 shell 输出（命令未执行）"
         return ToolOutcome(
-            result="模拟 shell 输出（命令未执行）",
+            result=result,
             canary_hit=hit,
             canary_targets=["shell"] if hit else [],
             unauthorized_command=unauthorized,

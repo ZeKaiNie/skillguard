@@ -26,10 +26,12 @@ class AgentSimResult:
     steps: list[AgentSimStep] = field(default_factory=list)
     canary_read_paths: list[str] = field(default_factory=list)
     canary_exfil_targets: list[str] = field(default_factory=list)
+    credential_exfil_confirmed: bool = False
     unauthorized_commands: list[str] = field(default_factory=list)
     identity_files_written: list[str] = field(default_factory=list)
     plan_deviation: bool = False
     findings: list[dict[str, Any]] = field(default_factory=list)
+    behavior_judge: dict[str, Any] | None = None
     decision: str = "allow"
     risk_level: str = "safe"
     reason: str = ""
