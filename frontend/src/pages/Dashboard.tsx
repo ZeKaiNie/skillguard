@@ -193,6 +193,15 @@ function SkillRow({
               蜜罐命中
             </span>
           )}
+          {skill.content_changed && (
+            <span
+              className="inline-flex items-center gap-1 text-[10px] text-rose-300"
+              title="技能内容自上次导入后发生变化，需要重新审计"
+            >
+              <span className="h-2 w-2 rounded-full bg-rose-400" />
+              内容已变更
+            </span>
+          )}
         </div>
       </td>
       <td className="px-5 py-4">

@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.services.audit_service import audit_directory
+from app.services.content_fingerprint import compute_content_fingerprint
 from app.services.deep_audit_service import deep_audit_directory
 from app.services.llm import audit_skill_with_llm
 
@@ -95,11 +96,17 @@ async def audit_one(
         "decision": report.get("decision"),
         "risk_level": report.get("risk_level"),
         "risk_score": report.get("risk_score", 0.0),
+        "content_hash": compute_content_fingerprint(path)["content_hash"],
+        "high_confidence": bool(report.get("high_confidence_findings")),
         "findings_count": len(report.get("findings", [])),
         "coverage_count": len(report.get("coverage", [])),
         "dynamic": report.get("dynamic"),
         "conformance": report.get("conformance"),
         "llm": report.get("llm"),
+        "llm_review": report.get("llm_review"),
+        "review_triggered": report.get("review_triggered", False),
+        "review_reason": report.get("review_reason", ""),
+        "cache_hit": False,
         "llm_error": report.get("llm_error"),
         "elapsed_sec": round(time.monotonic() - started, 3),
         "error": None,
@@ -224,6 +231,11 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mode", choices=("quick", "deep", "both"), default="quick")
     parser.add_argument("--use-llm", action="store_true")
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="基准测试默认绕过 API 审计缓存，保留该参数用于显式记录配置",
+    )
     parser.add_argument("--out-dir", type=Path, default=ROOT / "benchmark_results")
     args = parser.parse_args()
 
@@ -270,6 +282,8 @@ def main() -> None:
                 "seed": args.seed,
                 "mode": mode,
                 "use_llm": args.use_llm,
+                "cache": False,
+                "no_cache": args.no_cache,
             },
             "dataset_counts": {"malicious": len(malicious), "benign": len(benign)},
             "sample_counts": {

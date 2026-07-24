@@ -117,6 +117,12 @@ export function SkillDetail() {
           </button>
         </div>
       </div>
+      {skill.content_changed && (
+        <div className="mb-4 rounded-lg border border-rose-400/30 bg-rose-400/10 p-3 text-sm text-rose-200">
+          内容已变更，已标记为 rug-pull 风险；变更文件：
+          {report.changed_files?.length ? ` ${report.changed_files.join("、")}` : " 请重新审计"}
+        </div>
+      )}
       {runningMode === "deep" && (
         <div className="mb-5 rounded-lg border border-cyan/30 bg-cyan/10 p-3 text-sm text-cyan">
           正在隔离沙箱中执行取证…
@@ -190,6 +196,19 @@ export function SkillDetail() {
             LLM 研判
           </h2>
           <p className="text-sm text-slate-400">{report.llm.summary || "LLM 已完成结构化分析。"}</p>
+          {report.review_triggered && (
+            <div className="mt-4 rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-200">
+              <div className="font-semibold">已触发二次复核</div>
+              <div className="mt-1">{report.review_reason || "边界样本或结论冲突"}</div>
+              {report.llm_review && (
+                <div className="mt-2 text-slate-300">
+                  二次结论：{report.llm_review.malicious ? "恶意" : "未确认恶意"}， confidence=
+                  {report.llm_review.confidence ?? 0}
+                  {report.llm_review.summary ? `；${report.llm_review.summary}` : ""}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
       {install && <InstallModal skill={skill} close={() => setInstall(false)} />}

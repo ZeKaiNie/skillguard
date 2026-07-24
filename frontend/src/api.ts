@@ -8,6 +8,8 @@ export interface Skill {
   source_url: string;
   commit_sha: string;
   content_hash: string;
+  skill_md_hash?: string;
+  content_changed?: boolean;
   local_path: string;
   risk_level: Risk;
   status: string;
@@ -51,8 +53,21 @@ export interface AuditReport {
   status?: string;
   dynamic?: DynamicReport;
   conformance?: ConformanceReport;
-  llm?: { findings?: Finding[]; summary?: string };
+  llm?: {
+    findings?: Finding[];
+    summary?: string;
+    malicious?: boolean;
+    confidence?: number;
+  };
+  llm_review?: { findings?: Finding[]; summary?: string; malicious?: boolean; confidence?: number };
+  review_triggered?: boolean;
+  review_reason?: string;
+  high_confidence_findings?: Finding[];
   llm_error?: string;
+  content_hash?: string;
+  content_changed?: boolean;
+  changed_files?: string[];
+  cache_hit?: boolean;
 }
 export interface DynamicReport {
   executed: boolean;
