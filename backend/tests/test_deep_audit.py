@@ -1,10 +1,25 @@
 from pathlib import Path
 
+import pytest
 from app.audit.capabilities import Capability, DynamicAuditResult
 from app.audit.conformance import verify_conformance
 from app.audit.dynamic.models import DynamicAuditResult as DynamicEngineResult
 from app.services import deep_audit_service
 from app.services.deep_audit_service import deep_audit_directory
+
+
+@pytest.fixture(autouse=True)
+def disable_real_agentsim(monkeypatch):
+    async def fake_agent_sim(_root):
+        return {
+            "executed": False,
+            "skipped": True,
+            "decision": "allow",
+            "risk_level": "safe",
+            "reason": "测试跳过 agent-sim",
+        }
+
+    monkeypatch.setattr(deep_audit_service, "run_agent_sim", fake_agent_sim)
 
 
 def test_deep_audit_benign_subprocess_backend(tmp_path: Path, monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ..audit.agentsim import run_agent_sim
 from ..audit.capabilities import declared_from_skill_md
 from ..audit.conformance import verify_conformance
 from ..audit.dynamic.models import DynamicAuditResult
@@ -77,6 +78,7 @@ def _strictest_risk_level(*levels: str) -> str:
 def deep_audit_directory(root: Path, allow_unsafe_subprocess: bool = False) -> dict:
     """执行深度审计；Docker 不可用时默认安全降级，不运行宿主机子进程。"""
     report = audit_directory(root)
+    agent_sim = _run_agent_sim_sync(root)
     code_blocks, code_languages = _collect_code(root)
 
     if is_docker_available():
@@ -85,6 +87,8 @@ def deep_audit_directory(root: Path, allow_unsafe_subprocess: bool = False) -> d
         backend = "subprocess"
     else:
         reason = "未检测到 Docker，深度审计不可用（可在信任环境显式开启子进程兜底）"
+        agent_decision = agent_sim.get("decision", "allow")
+        agent_level = agent_sim.get("risk_level", "safe")
         report.update(
             {
                 "mode": "deep",
@@ -103,6 +107,9 @@ def deep_audit_directory(root: Path, allow_unsafe_subprocess: bool = False) -> d
                     "reason": reason,
                 },
                 "conformance": None,
+                "agent_sim": agent_sim,
+                "decision": _strictest(report["decision"], agent_decision),
+                "risk_level": _strictest_risk_level(report["risk_level"], agent_level),
             }
         )
         return report
@@ -122,8 +129,18 @@ def deep_audit_directory(root: Path, allow_unsafe_subprocess: bool = False) -> d
         if dynamic_result.honeypot_triggered or dynamic_result.risk_score >= 0.6
         else ("review" if dynamic_result.risk_score >= 0.25 else "allow")
     )
-    decision = _strictest(report["decision"], conformance.decision, dynamic_decision)
-    risk_score = max(report["risk_score"], dynamic_result.risk_score, conformance.deviation_score)
+    decision = _strictest(
+        report["decision"],
+        conformance.decision,
+        dynamic_decision,
+        agent_sim.get("decision", "allow"),
+    )
+    risk_score = max(
+        report["risk_score"],
+        dynamic_result.risk_score,
+        conformance.deviation_score,
+        1.0 if agent_sim.get("decision") == "deny" else 0.6 if agent_sim.get("decision") == "review" else 0.0,
+    )
     if decision == "deny":
         fused_level = "critical" if dynamic_result.honeypot_triggered else "high"
     elif decision == "review":
@@ -138,9 +155,26 @@ def deep_audit_directory(root: Path, allow_unsafe_subprocess: bool = False) -> d
             "status": "complete" if dynamic_result.executed else "deep_unavailable",
             "dynamic": _dynamic_dict(dynamic_result),
             "conformance": conformance.model_dump(),
+            "agent_sim": agent_sim,
             "decision": decision,
             "risk_score": min(1.0, risk_score),
             "risk_level": risk_level,
         }
     )
     return report
+
+
+def _run_agent_sim_sync(root: Path) -> dict:
+    """在同步深度入口中运行异步 agent-sim，异常时安全降级。"""
+    import asyncio
+
+    try:
+        return asyncio.run(run_agent_sim(root))
+    except Exception as exc:
+        return {
+            "executed": False,
+            "skipped": True,
+            "decision": "allow",
+            "risk_level": "safe",
+            "reason": f"agent-sim 启动失败，已安全跳过：{exc}",
+        }
