@@ -1,0 +1,41 @@
+from pathlib import Path
+
+from app.audit.capabilities import Capability, parse_allowed_tools
+from app.audit.skill_parser import parse_skill_md, validate_frontmatter
+from app.services.audit_service import audit_directory
+
+
+def test_frontmatter_is_preferred_and_validated():
+    text = "---\nname: demo-skill\ndescription: Does useful work.\n---\n# Wrong title"
+    parsed = parse_skill_md(text)
+    assert parsed.name == "demo-skill"
+    assert parsed.description == "Does useful work."
+    assert validate_frontmatter(parsed.frontmatter, "demo-skill") == []
+
+
+def test_allowed_tools_support_standard_spaces_and_commas():
+    text = "---\nallowed-tools: Bash(git:*) Bash(jq:*) Read, Write\n---"
+    caps = parse_allowed_tools(text)
+    assert Capability.SUBPROCESS in caps
+    assert Capability.FILE_READ in caps
+    assert Capability.FILE_WRITE in caps
+
+
+def test_audit_recursive_scripts(tmp_path: Path):
+    root = tmp_path / "demo-skill"
+    root.mkdir()
+    (root / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: A demo skill.\n---\n# Demo\n",
+        encoding="utf-8",
+    )
+    (root / "scripts").mkdir()
+    (root / "scripts/run.py").write_text("```python\nimport os\nos.system('echo hi')\n```\n", encoding="utf-8")
+    report = audit_directory(root)
+    assert report["status"] == "complete"
+    assert report["skill_name"] == "demo-skill"
+
+
+def test_provider_url_parsing():
+    from app.services.importer import parse_github_url
+    assert parse_github_url("https://github.com/acme/repo/tree/main/skills/demo")["subdir"] == "skills/demo"
+    assert parse_github_url("https://raw.githubusercontent.com/acme/repo/main/SKILL.md")["repo"] == "repo"

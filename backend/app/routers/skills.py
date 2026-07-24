@@ -1,0 +1,278 @@
+"""技能库、导入、审计、安装和生成 API。"""
+import hashlib
+import json
+import shutil
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlmodel import Session, select
+
+from ..core.config import ensure_library, load_settings
+from ..core.db import get_session
+from ..models.db import Installation, Skill
+from ..services.audit_service import audit_directory
+from ..services.importer import import_github, import_local
+from ..services.llm import generate_json
+from ..services.providers import provider_paths
+
+router = APIRouter(prefix="/api/skills", tags=["skills"])
+
+
+class GithubImport(BaseModel):
+    url: str
+
+
+class LocalImport(BaseModel):
+    path: str
+
+
+class AuditRequest(BaseModel):
+    use_llm: bool = False
+
+
+class InstallRequest(BaseModel):
+    provider: str
+    scope: str = "user"
+    project_path: str | None = None
+    force: bool = False
+
+
+class GenerateRequest(BaseModel):
+    description: str | None = None
+    conversation: str | None = None
+
+
+class PublishRequest(BaseModel):
+    repo_url: str
+    subdir: str | None = None
+
+
+def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
+    saved = []
+    for item in items:
+        audit = item["audit"]
+        obj = Skill(name=item["name"], description=audit.get("description", item.get("description", "")),
+                    source_url=item.get("source_url", ""), commit_sha=item.get("commit_sha", ""),
+                    content_hash=item["content_hash"], local_path=item["local_path"],
+                    risk_level=audit.get("risk_level", "unknown"), audit_json=json.dumps(audit, ensure_ascii=False))
+        session.add(obj)
+        saved.append(obj)
+    session.commit()
+    for obj in saved:
+        session.refresh(obj)
+    return saved
+
+
+@router.get("")
+def list_skills(session: Session = Depends(get_session)):
+    skills = session.exec(select(Skill).order_by(Skill.id.desc())).all()
+    return [
+        {
+            "id": skill.id,
+            "name": skill.name,
+            "description": skill.description,
+            "source_url": skill.source_url,
+            "commit_sha": skill.commit_sha,
+            "content_hash": skill.content_hash,
+            "local_path": skill.local_path,
+            "risk_level": skill.risk_level,
+            "status": skill.status,
+            "created_at": skill.created_at,
+            "updated_at": skill.updated_at,
+            "decision": json.loads(skill.audit_json or "{}").get("decision"),
+            "installations": [
+                item.model_dump()
+                for item in session.exec(
+                    select(Installation).where(Installation.skill_id == skill.id)
+                ).all()
+            ],
+        }
+        for skill in skills
+    ]
+
+
+@router.get("/{skill_id}")
+def get_skill(skill_id: int, session: Session = Depends(get_session)):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    installations = session.exec(
+        select(Installation).where(Installation.skill_id == skill_id)
+    ).all()
+    return {
+        **skill.model_dump(),
+        "installations": [item.model_dump() for item in installations],
+        "audit": json.loads(skill.audit_json or "{}"),
+    }
+
+
+@router.post("/import/github")
+def import_from_github(body: GithubImport, session: Session = Depends(get_session)):
+    try:
+        return _persist_imported(import_github(body.url), session)
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/import/local")
+def import_from_local(body: LocalImport, session: Session = Depends(get_session)):
+    try:
+        return _persist_imported(import_local(body.path), session)
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/{skill_id}/audit")
+async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: Session = Depends(get_session)):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    report = audit_directory(Path(skill.local_path))
+    if body and body.use_llm:
+        try:
+            prompt = "审计以下 Agent Skill，输出 JSON：{findings:[{category,severity,evidence}],summary:string}。\n" + json.dumps(report, ensure_ascii=False)
+            report["llm"] = await generate_json(prompt, load_settings())
+            report["findings"].extend(report["llm"].get("findings", []))
+        except Exception as exc:
+            report["llm_error"] = str(exc)
+    skill.audit_json = json.dumps(report, ensure_ascii=False)
+    skill.risk_level = report["risk_level"]
+    skill.updated_at = datetime.now(timezone.utc)
+    session.add(skill)
+    session.commit()
+    return report
+
+
+@router.get("/{skill_id}/audit")
+def get_audit(skill_id: int, session: Session = Depends(get_session)):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    return json.loads(skill.audit_json or "{}")
+
+
+@router.post("/{skill_id}/install")
+def install_skill(skill_id: int, body: InstallRequest, session: Session = Depends(get_session)):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    if skill.risk_level in ("high", "critical") and not body.force:
+        raise HTTPException(409, "高风险技能需要 force=true 才能装载")
+    try:
+        target_root = provider_paths(body.provider, body.scope, body.project_path)[0]
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    target = target_root / skill.name
+    target_root.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(skill.local_path, target)
+    installation = Installation(skill_id=skill.id, provider=body.provider, scope=body.scope, path=str(target))
+    session.add(installation)
+    session.commit()
+    session.refresh(installation)
+    return installation
+
+
+@router.delete("/{skill_id}/install/{installation_id}")
+def uninstall_skill(skill_id: int, installation_id: int, session: Session = Depends(get_session)):
+    installation = session.get(Installation, installation_id)
+    if not installation or installation.skill_id != skill_id:
+        raise HTTPException(404, "装载记录不存在")
+    path = Path(installation.path)
+    if path.exists():
+        shutil.rmtree(path)
+    session.delete(installation)
+    session.commit()
+    return {"ok": True}
+
+
+@router.delete("/{skill_id}")
+def delete_skill(skill_id: int, session: Session = Depends(get_session)):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    installations = session.exec(
+        select(Installation).where(Installation.skill_id == skill_id)
+    ).all()
+    for installation in installations:
+        path = Path(installation.path)
+        if path.exists():
+            shutil.rmtree(path)
+        session.delete(installation)
+    local_path = Path(skill.local_path)
+    if local_path.exists():
+        shutil.rmtree(local_path)
+    session.delete(skill)
+    session.commit()
+    return {"ok": True}
+
+
+@router.post("/generate")
+async def generate_skill(body: GenerateRequest, session: Session = Depends(get_session)):
+    text = body.description or body.conversation
+    if not text:
+        raise HTTPException(400, "description 或 conversation 至少提供一个")
+    prompt = """生成一个 Agent Skills 标准的 SKILL.md 草稿，只输出 JSON：
+{"name":"kebab-case","description":"做什么以及何时使用","content":"完整 Markdown"}
+要求 name 与目录名兼容，不写入秘密，不使用过宽权限。输入：""" + text
+    try:
+        draft = await generate_json(prompt, load_settings())
+    except Exception as exc:
+        raise HTTPException(502, str(exc)) from exc
+    name = draft.get("name", "generated-skill")
+    target = ensure_library() / name
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "SKILL.md").write_text(draft["content"], encoding="utf-8")
+    report = audit_directory(target)
+    obj = Skill(name=name, description=draft.get("description", ""), local_path=str(target),
+                content_hash=hashlib.sha256((target / "SKILL.md").read_bytes()).hexdigest(),
+                risk_level=report["risk_level"], status="draft", audit_json=json.dumps(report, ensure_ascii=False))
+    session.add(obj)
+    session.commit()
+    session.refresh(obj)
+    return obj
+
+
+@router.post("/{skill_id}/approve")
+def approve_skill(skill_id: int, session: Session = Depends(get_session)):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    skill.status = "approved"
+    session.add(skill)
+    session.commit()
+    return skill
+
+
+@router.post("/{skill_id}/publish")
+def publish_skill(skill_id: int, body: PublishRequest, session: Session = Depends(get_session)):
+    """把技能复制到已认证的 Git 仓库并提交推送。"""
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    try:
+        with tempfile.TemporaryDirectory(prefix="skillguard-publish-") as temp:
+            root = Path(temp) / "repo"
+            subprocess.run(["git", "clone", body.repo_url, str(root)], check=True, capture_output=True, text=True)
+            target = root / (body.subdir or skill.name)
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(skill.local_path, target)
+            readme = root / "README.md"
+            old = readme.read_text(encoding="utf-8") if readme.exists() else "# Skills\n\n"
+            if "| Name | Description | Risk |" not in old:
+                old += "\n| Name | Description | Risk |\n|---|---|---|\n"
+            if f"| {skill.name} |" not in old:
+                old += f"| {skill.name} | {skill.description} | `{skill.risk_level}` |\n"
+            readme.write_text(old, encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", str(target.relative_to(root)), "README.md"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", f"Add skill {skill.name}"], check=True, capture_output=True, text=True)
+            subprocess.run(["git", "-C", str(root), "push"], check=True, capture_output=True, text=True)
+        return {"ok": True, "repo_url": body.repo_url, "skill": skill.name}
+    except subprocess.CalledProcessError as exc:
+        raise HTTPException(400, exc.stderr or "git publish failed") from exc

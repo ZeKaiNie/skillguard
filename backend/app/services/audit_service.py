@@ -1,0 +1,57 @@
+"""静态多层审计服务，复用 shadowBlade 的解析和代码扫描逻辑。"""
+from pathlib import Path
+
+from ..audit.scanner import scan_code_blocks
+from ..audit.skill_parser import extract_code_blocks, parse_skill_md, validate_frontmatter
+
+
+def audit_directory(root: Path) -> dict:
+    """递归审计整个 skill 目录，避免只检查 SKILL.md 漏掉 scripts。"""
+    md = root / "SKILL.md"
+    content = md.read_text(encoding="utf-8", errors="replace")
+    metadata = parse_skill_md(content)
+    metadata.frontmatter_errors.extend(validate_frontmatter(metadata.frontmatter, root.name))
+    all_findings = []
+    all_errors = []
+    extra_code = []
+    extra_languages = []
+    for file in root.rglob("*"):
+        if not file.is_file() or file.suffix.lower() not in {".md", ".py", ".sh", ".bash", ".js", ".ts", ".yml", ".yaml"}:
+            continue
+        text = file.read_text(encoding="utf-8", errors="replace")
+        if file == md:
+            continue
+        blocks, languages = extract_code_blocks(text)
+        extra_code.extend(blocks)
+        extra_languages.extend(languages)
+        extra = parse_skill_md(text)
+        if extra.has_ascii_smuggling:
+            all_findings.append({"severity": "high", "category": "unicode_steganography", "message": f"检测到隐写: {file}"})
+        if extra.matched_patterns:
+            all_findings.append({"severity": "medium", "category": "suspicious_pattern", "message": f"{file}: {', '.join(extra.matched_patterns)}"})
+    report = scan_code_blocks(
+        metadata.code_blocks + extra_code,
+        metadata.code_language + extra_languages,
+    )
+    all_findings.extend([f.__dict__ for f in report.findings])
+    all_errors.extend(report.errors)
+    if metadata.frontmatter_errors:
+        all_findings.extend({"severity": "medium", "category": "format", "message": e} for e in metadata.frontmatter_errors)
+    high = sum(1 for f in all_findings if f.get("severity") in ("high", "critical"))
+    medium = sum(1 for f in all_findings if f.get("severity") == "medium")
+    risk_score = min(1.0, high * 0.25 + medium * 0.08 + (0.3 if metadata.has_ascii_smuggling else 0))
+    decision = "deny" if high >= 2 or metadata.has_ascii_smuggling else ("review" if all_findings else "allow")
+    risk_level = "critical" if decision == "deny" and high >= 3 else ("high" if decision == "deny" else ("medium" if decision == "review" else "safe"))
+    return {
+        "skill_name": metadata.name or root.name,
+        "description": metadata.description,
+        "frontmatter": metadata.frontmatter,
+        "frontmatter_errors": metadata.frontmatter_errors,
+        "declared_capabilities": metadata.declared_capabilities,
+        "findings": all_findings,
+        "scanner_errors": all_errors,
+        "risk_score": risk_score,
+        "risk_level": risk_level,
+        "decision": decision,
+        "status": "complete",
+    }

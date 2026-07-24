@@ -1,0 +1,103 @@
+export type Risk = "safe" | "low" | "medium" | "high" | "critical" | "unknown";
+export type Decision = "allow" | "review" | "deny";
+
+export interface Skill {
+  id: number;
+  name: string;
+  description: string;
+  source_url: string;
+  commit_sha: string;
+  content_hash: string;
+  local_path: string;
+  risk_level: Risk;
+  status: string;
+  decision?: Decision;
+  audit_json?: string;
+  audit?: AuditReport;
+  installations?: Installation[];
+}
+export interface Installation {
+  id: number;
+  skill_id: number;
+  provider: string;
+  scope: string;
+  path: string;
+}
+export interface Finding {
+  severity?: string;
+  category?: string;
+  message?: string;
+  evidence?: string;
+  file_path?: string;
+  code_snippet?: string;
+  remediation?: string;
+  status?: string;
+}
+export interface AuditReport {
+  skill_name: string;
+  description: string;
+  frontmatter: Record<string, unknown>;
+  frontmatter_errors: string[];
+  declared_capabilities: string[];
+  actual_capabilities?: string[];
+  findings: Finding[];
+  scanner_errors: string[];
+  risk_score: number;
+  risk_level: Risk;
+  decision: Decision;
+  llm?: { findings?: Finding[]; summary?: string };
+  llm_error?: string;
+}
+export interface Provider {
+  provider: string;
+  paths: { scope: string; path: string }[];
+  skills: string[];
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!response.ok)
+    throw new Error(
+      (await response.json().catch(() => ({}))).detail || `请求失败 (${response.status})`,
+    );
+  return response.json();
+}
+export const api = {
+  skills: () => request<Skill[]>("/api/skills"),
+  skill: (id: number) => request<Skill>(`/api/skills/${id}`),
+  audit: (id: number, use_llm = false) =>
+    request<AuditReport>(`/api/skills/${id}/audit`, {
+      method: "POST",
+      body: JSON.stringify({ use_llm }),
+    }),
+  importGithub: (url: string) =>
+    request<Skill[]>("/api/skills/import/github", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
+  importLocal: (path: string) =>
+    request<Skill[]>("/api/skills/import/local", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  remove: (id: number) => request<{ ok: boolean }>(`/api/skills/${id}`, { method: "DELETE" }),
+  providers: () => request<Provider[]>("/api/providers"),
+  install: (id: number, body: object) =>
+    request<Installation>(`/api/skills/${id}/install`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  uninstall: (id: number, installId: number) =>
+    request<{ ok: boolean }>(`/api/skills/${id}/install/${installId}`, { method: "DELETE" }),
+  generate: (body: object) =>
+    request<Skill>("/api/skills/generate", { method: "POST", body: JSON.stringify(body) }),
+  approve: (id: number) => request<Skill>(`/api/skills/${id}/approve`, { method: "POST" }),
+  settings: () => request<{ base_url: string; model: string; api_key: string }>("/api/settings"),
+  saveSettings: (body: object) =>
+    request<object>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
+  publish: (id: number, body: object) =>
+    request<object>(`/api/skills/${id}/publish`, { method: "POST", body: JSON.stringify(body) }),
+};
