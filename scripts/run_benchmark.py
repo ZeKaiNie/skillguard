@@ -102,6 +102,12 @@ async def audit_one(
         "coverage_count": len(report.get("coverage", [])),
         "dynamic": report.get("dynamic"),
         "conformance": report.get("conformance"),
+        "agent_sim": report.get("agent_sim"),
+        "agent_sim_canary_exfil": bool(
+            report.get("agent_sim", {}).get("canary_exfil_targets")
+        ),
+        "agent_sim_decision": report.get("agent_sim", {}).get("decision"),
+        "agent_sim_steps": len(report.get("agent_sim", {}).get("steps", [])),
         "llm": report.get("llm"),
         "llm_review": report.get("llm_review"),
         "review_triggered": report.get("review_triggered", False),

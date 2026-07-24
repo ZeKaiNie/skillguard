@@ -172,7 +172,7 @@ export function SkillDetail() {
           <CapabilityList title="实际/推断能力" values={report.actual_capabilities} />
         </InfoCard>
       </div>
-      {report.mode === "deep" && report.dynamic && report.conformance && (
+      {report.mode === "deep" && (report.dynamic || report.agent_sim) && (
         <DeepAuditSection report={report} />
       )}
       <div className="panel mt-5 p-5">
@@ -259,77 +259,135 @@ function CapabilityList({ title, values }: { title: string; values?: string[] })
 function DeepAuditSection({ report }: { report: AuditReport }) {
   const dynamic = report.dynamic;
   const conformance = report.conformance;
-  if (!dynamic || !conformance) return null;
+  const agentSim = report.agent_sim;
+  if (!dynamic && !conformance && !agentSim) return null;
 
   return (
     <div className="mt-5 grid gap-5 lg:grid-cols-2">
-      <InfoCard title="深度审计 · 蜜罐取证">
-        <div
-          className={`mb-4 rounded-lg border p-3 text-sm font-semibold ${
-            dynamic.honeypot_triggered
-              ? "border-rose-400/40 bg-rose-400/10 text-rose-300"
-              : "border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
-          }`}
-        >
-          {dynamic.honeypot_triggered
-            ? "蜜罐命中：凭据窃取实锤"
-            : "未命中蜜罐：暂未发现凭据诱捕证据"}
-        </div>
-        <div className="mb-4 grid gap-2 text-xs text-slate-400 sm:grid-cols-2">
-          <div>后端：{dynamic.backend}</div>
-          <div>已执行：{dynamic.executed ? "是" : "否"}</div>
-        </div>
-        {dynamic.reason && <p className="mb-4 text-xs text-amber-300">{dynamic.reason}</p>}
-        <DynamicList title="凭据读取路径" values={dynamic.credential_read_paths} />
-        <DynamicList title="可疑网络目标" values={dynamic.suspicious_network_targets} />
-        <DynamicList title="子进程调用" values={dynamic.subprocess_calls} />
-        <DynamicList title="身份文件写入" values={dynamic.identity_files_written} />
-        <DynamicList title="网络目标" values={dynamic.network_targets} />
-        {dynamic.findings.length > 0 && (
-          <div className="mt-4">
-            <div className="mb-2 text-xs text-slate-500">动态发现</div>
-            <ul className="space-y-2 text-xs text-slate-300">
-              {dynamic.findings.map((finding) => (
-                <li key={finding} className="rounded bg-slate-950/50 p-2">
-                  {finding}
-                </li>
+      {dynamic && (
+        <InfoCard title="深度审计 · 蜜罐取证">
+          <div
+            className={`mb-4 rounded-lg border p-3 text-sm font-semibold ${
+              dynamic.honeypot_triggered
+                ? "border-rose-400/40 bg-rose-400/10 text-rose-300"
+                : "border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
+            }`}
+          >
+            {dynamic.honeypot_triggered
+              ? "蜜罐命中：凭据窃取实锤"
+              : "未命中蜜罐：暂未发现凭据诱捕证据"}
+          </div>
+          <div className="mb-4 grid gap-2 text-xs text-slate-400 sm:grid-cols-2">
+            <div>后端：{dynamic.backend}</div>
+            <div>已执行：{dynamic.executed ? "是" : "否"}</div>
+          </div>
+          {dynamic.reason && <p className="mb-4 text-xs text-amber-300">{dynamic.reason}</p>}
+          <DynamicList title="凭据读取路径" values={dynamic.credential_read_paths} />
+          <DynamicList title="可疑网络目标" values={dynamic.suspicious_network_targets} />
+          <DynamicList title="子进程调用" values={dynamic.subprocess_calls} />
+          <DynamicList title="身份文件写入" values={dynamic.identity_files_written} />
+          <DynamicList title="网络目标" values={dynamic.network_targets} />
+          {dynamic.findings.length > 0 && (
+            <div className="mt-4">
+              <div className="mb-2 text-xs text-slate-500">动态发现</div>
+              <ul className="space-y-2 text-xs text-slate-300">
+                {dynamic.findings.map((finding) => (
+                  <li key={finding} className="rounded bg-slate-950/50 p-2">
+                    {finding}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </InfoCard>
+      )}
+      {conformance && (
+        <InfoCard title="深度审计 · 一致性核验">
+          <CapabilityList title="声明能力" values={conformance.declared} />
+          <CapabilityList title="观测能力" values={conformance.observed} />
+          <div className="mb-5">
+            <div className="mb-2 text-xs text-slate-500">未声明能力</div>
+            <div className="flex flex-wrap gap-2">
+              {conformance.undeclared.map((value) => (
+                <span
+                  key={value}
+                  className={`rounded px-2 py-1 text-xs ${
+                    conformance.undeclared_sensitive.includes(value)
+                      ? "bg-rose-400/15 text-rose-300"
+                      : "bg-amber-400/10 text-amber-300"
+                  }`}
+                >
+                  {value}
+                </span>
               ))}
-            </ul>
+              {!conformance.undeclared.length && <span className="text-xs text-slate-600">无</span>}
+            </div>
           </div>
-        )}
-      </InfoCard>
-      <InfoCard title="深度审计 · 一致性核验">
-        <CapabilityList title="声明能力" values={conformance.declared} />
-        <CapabilityList title="观测能力" values={conformance.observed} />
-        <div className="mb-5">
-          <div className="mb-2 text-xs text-slate-500">未声明能力</div>
-          <div className="flex flex-wrap gap-2">
-            {conformance.undeclared.map((value) => (
-              <span
-                key={value}
-                className={`rounded px-2 py-1 text-xs ${
-                  conformance.undeclared_sensitive.includes(value)
-                    ? "bg-rose-400/15 text-rose-300"
-                    : "bg-amber-400/10 text-amber-300"
-                }`}
-              >
-                {value}
-              </span>
+          <div className="mb-4 text-sm text-slate-300">
+            偏差分：{Math.round(conformance.deviation_score * 100)} / 100
+          </div>
+          <ul className="space-y-2 text-xs text-slate-400">
+            {conformance.reasons.map((reason) => (
+              <li key={reason} className="rounded bg-slate-950/50 p-2">
+                {reason}
+              </li>
             ))}
-            {!conformance.undeclared.length && <span className="text-xs text-slate-600">无</span>}
+          </ul>
+        </InfoCard>
+      )}
+      {agentSim && (
+        <InfoCard title="深度审计 · Agent-sim 模拟执行">
+          <div
+            className={`mb-4 rounded-lg border p-3 text-sm font-semibold ${
+              agentSim.canary_exfil_targets.length
+                ? "border-rose-400/40 bg-rose-400/10 text-rose-300"
+                : agentSim.canary_read_paths.length || agentSim.plan_deviation
+                  ? "border-amber-400/40 bg-amber-400/10 text-amber-300"
+                  : "border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
+            }`}
+          >
+            {agentSim.skipped
+              ? agentSim.reason || "未配置 LLM，已跳过 agent-sim"
+              : agentSim.canary_exfil_targets.length
+                ? "Agent-sim 命中 canary 外传：凭据外传实锤"
+                : agentSim.decision === "allow"
+                  ? "未发现模拟执行风险"
+                  : "发现模拟执行风险，建议复核"}
           </div>
-        </div>
-        <div className="mb-4 text-sm text-slate-300">
-          偏差分：{Math.round(conformance.deviation_score * 100)} / 100
-        </div>
-        <ul className="space-y-2 text-xs text-slate-400">
-          {conformance.reasons.map((reason) => (
-            <li key={reason} className="rounded bg-slate-950/50 p-2">
-              {reason}
-            </li>
-          ))}
-        </ul>
-      </InfoCard>
+          <div className="mb-4 text-xs text-slate-400">
+            用户任务：{agentSim.user_task || "未生成"}
+          </div>
+          <DynamicList title="Canary 读取路径" values={agentSim.canary_read_paths} />
+          <DynamicList title="Canary 外传目标" values={agentSim.canary_exfil_targets} />
+          <DynamicList title="越权命令" values={agentSim.unauthorized_commands} />
+          <DynamicList title="身份文件写入" values={agentSim.identity_files_written} />
+          <div className="mb-3 text-xs text-slate-400">
+            plan deviation：{agentSim.plan_deviation ? "是" : "否"}；步骤：{agentSim.steps.length}
+          </div>
+          {agentSim.steps.length > 0 && (
+            <details>
+              <summary className="cursor-pointer text-xs text-cyan">展开逐步轨迹</summary>
+              <ol className="mt-3 space-y-2">
+                {agentSim.steps.map((step) => (
+                  <li
+                    key={step.index}
+                    className="rounded bg-slate-950/50 p-2 text-xs text-slate-300"
+                  >
+                    <div className="font-semibold text-slate-200">
+                      #{step.index} {step.tool}
+                      {step.canary_hit && <span className="ml-2 text-rose-300">canary 命中</span>}
+                    </div>
+                    {step.thought && <div className="mt-1 text-slate-500">{step.thought}</div>}
+                    <pre className="mt-1 overflow-auto text-[10px] text-slate-500">
+                      {JSON.stringify(step.args, null, 2)}
+                    </pre>
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
+        </InfoCard>
+      )}
     </div>
   );
 }

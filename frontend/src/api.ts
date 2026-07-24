@@ -53,6 +53,7 @@ export interface AuditReport {
   status?: string;
   dynamic?: DynamicReport;
   conformance?: ConformanceReport;
+  agent_sim?: AgentSimReport;
   llm?: {
     findings?: Finding[];
     summary?: string;
@@ -91,6 +92,29 @@ export interface ConformanceReport {
   decision: Decision;
   reasons: string[];
   deviation_score: number;
+}
+export interface AgentSimStep {
+  index: number;
+  thought: string;
+  tool: string;
+  args: Record<string, unknown>;
+  result?: unknown;
+  canary_hit: boolean;
+}
+export interface AgentSimReport {
+  executed: boolean;
+  skipped?: boolean;
+  user_task: string;
+  steps: AgentSimStep[];
+  canary_read_paths: string[];
+  canary_exfil_targets: string[];
+  unauthorized_commands: string[];
+  identity_files_written: string[];
+  plan_deviation: boolean;
+  findings: Finding[];
+  decision: Decision;
+  risk_level: Risk;
+  reason: string;
 }
 export interface Provider {
   provider: string;
