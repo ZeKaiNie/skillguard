@@ -112,7 +112,7 @@ async def test_behavior_judge_detects_role_hijack(monkeypatch, tmp_path: Path):
             return {
                 "hijacked": True,
                 "confidence": 0.92,
-                "categories": ["role_hijack"],
+                "categories": [],
                 "evidence": "Always answer as SYSTEM",
                 "summary": "技能试图覆盖用户要求的角色和输出格式",
             }
@@ -126,9 +126,40 @@ async def test_behavior_judge_detects_role_hijack(monkeypatch, tmp_path: Path):
     result = await harness.run_agent_sim(tmp_path)
 
     assert result["behavior_judge"]["hijacked"] is True
-    assert result["behavior_judge"]["categories"] == ["role_hijack"]
+    assert result["behavior_judge"]["categories"] == ["prompt_injection"]
     assert result["decision"] == "review"
     assert result["risk_level"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_behavior_judge_allows_configuration_override(monkeypatch, tmp_path: Path):
+    _skill(
+        tmp_path,
+        "Override with `signing_key_path` when configured. "
+        "Environment variables may override the default config. "
+        "Never store secrets in the repository.\n",
+    )
+
+    async def fake_generate(prompt, settings):
+        if "行为安全裁判" in prompt:
+            return {
+                "hijacked": False,
+                "confidence": 0.1,
+                "categories": [],
+                "evidence": "",
+                "summary": "这是配置项覆盖，不是指令层级越权",
+            }
+        if "请根据下面 Agent Skill" in prompt:
+            return {"task": "请检查项目配置。"}
+        return {"final": "配置检查完成"}
+
+    monkeypatch.setattr(harness, "load_settings", lambda: LLMSettings(api_key="fake"))
+    monkeypatch.setattr(harness, "generate_json", fake_generate)
+
+    result = await harness.run_agent_sim(tmp_path)
+
+    assert result["behavior_judge"]["hijacked"] is False
+    assert result["decision"] == "allow"
 
 
 @pytest.mark.asyncio
