@@ -13,6 +13,7 @@ class LLMSettings(BaseModel):
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str = ""
     model: str = "deepseek-v4-pro"
+    judge_consensus: int = 2
 
 
 def load_settings() -> LLMSettings:

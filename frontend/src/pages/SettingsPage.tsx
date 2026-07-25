@@ -4,7 +4,12 @@ import { api } from "../api";
 import { PageTitle } from "../components/ui";
 
 export function SettingsPage() {
-  const [form, setForm] = useState({ base_url: "", model: "", api_key: "" });
+  const [form, setForm] = useState({
+    base_url: "",
+    model: "",
+    api_key: "",
+    judge_consensus: 2,
+  });
   const [apiKeyChanged, setApiKeyChanged] = useState(false);
   const [saved, setSaved] = useState("");
 
@@ -16,9 +21,15 @@ export function SettingsPage() {
   }, []);
 
   const save = async () => {
-    const payload: { base_url: string; model: string; api_key?: string } = {
+    const payload: {
+      base_url: string;
+      model: string;
+      judge_consensus: number;
+      api_key?: string;
+    } = {
       base_url: form.base_url,
       model: form.model,
+      judge_consensus: form.judge_consensus,
     };
     // 未编辑 key 时完全不发送，避免把后端返回的打码值保存进去。
     if (apiKeyChanged) payload.api_key = form.api_key;
@@ -52,6 +63,21 @@ export function SettingsPage() {
               value={form.model}
               onChange={(event) => setForm({ ...form, model: event.target.value })}
               placeholder="deepseek-v4-pro"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-2 block text-sm text-slate-300">
+              行为裁判次数 <span className="text-xs text-slate-600">（1–5，默认 2）</span>
+            </span>
+            <input
+              className="field"
+              type="number"
+              min={1}
+              max={5}
+              value={form.judge_consensus}
+              onChange={(event) =>
+                setForm({ ...form, judge_consensus: Number(event.target.value) || 1 })
+              }
             />
           </label>
           <label className="block">
