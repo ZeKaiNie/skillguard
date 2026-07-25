@@ -2,7 +2,9 @@ import json
 from pathlib import Path
 
 import pytest
-from app.routers.skills import _persist_imported
+from app.models.db import Skill
+from app.routers import skills as skills_router
+from app.routers.skills import AuditRequest, _persist_imported
 from app.services import llm
 from app.services.audit_service import audit_directory
 from app.services.content_fingerprint import (
@@ -35,6 +37,91 @@ def test_content_fingerprint_and_changed_files(tmp_path: Path):
         mode="deep",
         use_llm=False,
     )
+    assert not audit_cache_matches(
+        {
+            "content_hash": second["content_hash"],
+            "mode": "quick",
+            "llm_enabled": True,
+            "llm_error": "未配置 LLM API key",
+        },
+        second,
+        mode="quick",
+        use_llm=True,
+    )
+    assert audit_cache_matches(
+        {
+            "content_hash": second["content_hash"],
+            "mode": "quick",
+            "llm_enabled": True,
+            "llm": {"malicious": False, "findings": []},
+        },
+        second,
+        mode="quick",
+        use_llm=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_quick_llm_retries_after_failed_llm_report_cache(monkeypatch, tmp_path: Path):
+    (tmp_path / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+    fingerprint = compute_content_fingerprint(tmp_path)
+    skill = Skill(
+        id=1,
+        name="demo",
+        local_path=str(tmp_path),
+        content_hash=fingerprint["content_hash"],
+        skill_md_hash=fingerprint["skill_md_hash"],
+        file_hashes_json=json.dumps(fingerprint["file_hashes"]),
+        audit_json=json.dumps(
+            {
+                "content_hash": fingerprint["content_hash"],
+                "mode": "quick",
+                "llm_enabled": True,
+                "llm_error": "未配置 LLM API key",
+                "decision": "allow",
+                "risk_level": "safe",
+            }
+        ),
+    )
+
+    class FakeSession:
+        def get(self, _model, _skill_id):
+            return skill
+
+        def add(self, _value):
+            pass
+
+        def commit(self):
+            pass
+
+    calls = 0
+
+    async def fake_llm(_root, report):
+        nonlocal calls
+        calls += 1
+        report["llm"] = {"malicious": False, "findings": [], "summary": "stubbed"}
+
+    monkeypatch.setattr(
+        skills_router,
+        "audit_directory",
+        lambda _root: {"decision": "allow", "risk_level": "safe", "findings": []},
+    )
+    monkeypatch.setattr(skills_router, "audit_skill_with_llm", fake_llm)
+    monkeypatch.setattr(
+        skills_router,
+        "_report_with_baselines",
+        lambda _skill, report, _session, _fingerprint: report,
+    )
+
+    result = await skills_router.audit_skill(
+        1,
+        AuditRequest(use_llm=True, mode="quick"),
+        FakeSession(),
+    )
+
+    assert calls == 1
+    assert result["cache_hit"] is False
+    assert result["llm"]["summary"] == "stubbed"
 
 
 def test_refresh_marks_rug_pull_changed_files(tmp_path: Path):

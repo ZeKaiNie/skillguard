@@ -1,5 +1,6 @@
 """技能库、导入、审计、安装和生成 API。"""
 import json
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -32,6 +33,7 @@ from ..services.llm import audit_skill_with_llm, generate_json
 from ..services.providers import provider_paths
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
+logger = logging.getLogger(__name__)
 
 
 class GithubImport(BaseModel):
@@ -316,6 +318,7 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
                 report["status"] = "complete"
         except Exception as exc:
             report["llm_error"] = str(exc)
+            logger.exception("LLM 审计失败: skill_id=%s", skill_id)
     report["content_hash"] = fingerprint["content_hash"]
     report["skill_md_hash"] = fingerprint["skill_md_hash"]
     report["file_hashes"] = fingerprint["file_hashes"]

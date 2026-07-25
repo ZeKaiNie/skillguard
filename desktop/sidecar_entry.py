@@ -130,6 +130,9 @@ def main() -> None:
     except Exception:
         logging.getLogger("skillguard.sidecar").exception("后端应用初始化失败")
         raise
+    from app.core.config import log_settings_diagnostic
+
+    log_settings_diagnostic()
 
     watcher = _watch_parent_windows if os.name == "nt" else _watch_parent_unix
     threading.Thread(target=watcher, daemon=True).start()

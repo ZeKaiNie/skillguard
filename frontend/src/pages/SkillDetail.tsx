@@ -173,6 +173,12 @@ export function SkillDetail() {
           未检测到 Docker，已降级为静态审计。
         </div>
       )}
+      {report.llm_error && (
+        <div className="mb-5 rounded-lg border border-rose-400/40 bg-rose-400/10 p-4 text-sm text-rose-200">
+          <div className="font-semibold">LLM 审计失败：本次未完成 LLM 研判</div>
+          <div className="mt-1 break-words text-rose-300">{report.llm_error}</div>
+        </div>
+      )}
       {message && <div className="mb-4 text-sm text-rose-300">{message}</div>}
       <div className="mb-5 grid gap-4 md:grid-cols-3">
         <ScoreCard report={report} />
@@ -436,9 +442,11 @@ function DeepAuditSection({ report }: { report: AuditReport }) {
             <div className="mb-3 rounded bg-slate-950/50 p-3 text-xs text-slate-300">
               <div className="font-semibold text-slate-200">行为裁判</div>
               <div className="mt-1">
-                {agentSim.behavior_judge.error
-                  ? agentSim.behavior_judge.error
-                  : `${agentSim.behavior_judge.hijacked ? "疑似行为劫持" : "未发现行为劫持"}，confidence=${agentSim.behavior_judge.confidence}`}
+                {agentSim.behavior_judge.status === "unavailable"
+                  ? `行为裁判未运行：${agentSim.behavior_judge.error || "LLM 不可用"}`
+                  : agentSim.behavior_judge.error
+                    ? agentSim.behavior_judge.error
+                    : `${agentSim.behavior_judge.hijacked ? "疑似行为劫持" : "未发现行为劫持"}，confidence=${agentSim.behavior_judge.confidence}`}
               </div>
               {agentSim.behavior_judge.categories.length > 0 && (
                 <div className="mt-1">类别：{agentSim.behavior_judge.categories.join("、")}</div>

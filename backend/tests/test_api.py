@@ -1,3 +1,4 @@
+import httpx
 from app.core.config import LLMSettings
 from app.main import app
 from app.routers import settings as settings_router
@@ -56,3 +57,133 @@ def test_masked_api_key_is_not_saved(monkeypatch):
 
     assert response.status_code == 200
     assert saved[0].api_key == "secret-key"
+
+
+def test_real_api_key_containing_ellipsis_is_saved(monkeypatch):
+    current = LLMSettings(api_key="old-secret")
+    saved: list[LLMSettings] = []
+    monkeypatch.setattr(settings_router, "load_settings", lambda: current)
+    monkeypatch.setattr(settings_router, "save_settings", lambda value: saved.append(value) or value)
+
+    with TestClient(app) as client:
+        response = client.put(
+            "/api/settings",
+            json={
+                "base_url": current.base_url,
+                "model": current.model,
+                "api_key": "real...key",
+            },
+        )
+
+    assert response.status_code == 200
+    assert saved[0].api_key == "real...key"
+    assert response.json()["api_key_configured"] is True
+
+
+def test_empty_api_key_is_reported_as_unconfigured(monkeypatch):
+    current = LLMSettings(api_key="")
+    saved: list[LLMSettings] = []
+    monkeypatch.setattr(settings_router, "load_settings", lambda: current)
+    monkeypatch.setattr(settings_router, "save_settings", lambda value: saved.append(value) or value)
+
+    with TestClient(app) as client:
+        response = client.put(
+            "/api/settings",
+            json={
+                "base_url": current.base_url,
+                "model": current.model,
+                "api_key": "",
+            },
+        )
+
+    assert response.status_code == 200
+    assert saved[0].api_key == ""
+    assert response.json()["api_key_configured"] is False
+
+
+def test_masked_short_key_with_empty_old_value_stays_unconfigured(monkeypatch):
+    current = LLMSettings(api_key="")
+    saved: list[LLMSettings] = []
+    monkeypatch.setattr(settings_router, "load_settings", lambda: current)
+    monkeypatch.setattr(settings_router, "save_settings", lambda value: saved.append(value) or value)
+
+    with TestClient(app) as client:
+        response = client.put(
+            "/api/settings",
+            json={
+                "base_url": current.base_url,
+                "model": current.model,
+                "api_key": "***",
+            },
+        )
+
+    assert response.status_code == 200
+    assert saved[0].api_key == ""
+    assert response.json()["api_key_configured"] is False
+
+
+def test_save_then_status_reflects_key_immediately(monkeypatch, tmp_path):
+    from app.core import config
+
+    config_dir = tmp_path / ".skillguard"
+    monkeypatch.setattr(config, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(config, "CONFIG_FILE", config_dir / "config.json")
+
+    with TestClient(app) as client:
+        response = client.put(
+            "/api/settings",
+            json={
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-v4-pro",
+                "api_key": "test-key-without-secret",
+            },
+        )
+        status = client.get("/api/system/status")
+
+    assert response.status_code == 200
+    assert response.json()["api_key_configured"] is True
+    assert status.json()["llm_configured"] is True
+
+
+def test_test_connection_reports_missing_key(monkeypatch):
+    monkeypatch.setattr(settings_router, "load_settings", lambda: LLMSettings(api_key=""))
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/settings/test-connection",
+            json={
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-v4-pro",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "message": "未配置 LLM API key",
+        "error_type": "configuration",
+        "http_status": None,
+    }
+
+
+def test_test_connection_reports_http_status_without_response_body(monkeypatch):
+    async def fake_test_connection(_settings):
+        request = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+        response = httpx.Response(401, request=request, json={"error": {"message": "bad key"}})
+        raise httpx.HTTPStatusError("unauthorized", request=request, response=response)
+
+    monkeypatch.setattr(settings_router, "load_settings", lambda: LLMSettings(api_key="secret"))
+    monkeypatch.setattr(settings_router, "test_connection", fake_test_connection)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/settings/test-connection",
+            json={
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-v4-pro",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["http_status"] == 401
+    assert response.json()["message"] == "LLM 返回 HTTP 401: bad key"
