@@ -104,7 +104,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $sidecar = Join-Path $PWD "desktop/src-tauri/binaries/skillguard-backend-x86_64-pc-windows-msvc.exe"
+          $logDirectory = Join-Path $env:RUNNER_TEMP "skillguard-smoke-logs"
+          Remove-Item $logDirectory -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
           $env:SKILLGUARD_PARENT_PID = "$PID"
+          $env:SKILLGUARD_LOG_DIR = $logDirectory
           $process = Start-Process -FilePath $sidecar -ArgumentList "--desktop" -PassThru -WindowStyle Hidden
           try {
             $ready = $false
@@ -127,7 +131,12 @@ jobs:
             if (-not $ready) {
               throw "sidecar did not pass /api/health and /api/system/status checks"
             }
+            $logPath = Join-Path $logDirectory "sidecar.log"
+            if (-not (Test-Path $logPath) -or (Get-Item $logPath).Length -le 0) {
+              throw "sidecar log file was not created or is empty"
+            }
             Write-Host "Windows sidecar API checks passed"
+            Write-Host "Windows sidecar log file check passed: $logPath"
           } finally {
             if (-not $process.HasExited) {
               Stop-Process -Id $process.Id -Force
@@ -141,14 +150,19 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $sidecar = Join-Path $PWD "desktop/src-tauri/binaries/skillguard-backend-x86_64-pc-windows-msvc.exe"
+          $logDirectory = Join-Path $env:RUNNER_TEMP "skillguard-orphan-logs"
+          Remove-Item $logDirectory -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
           $pidFile = Join-Path $env:RUNNER_TEMP "skillguard-sidecar.pid"
           $helper = Join-Path $env:RUNNER_TEMP "skillguard-sidecar-helper.ps1"
           @'
           param(
             [string]$Sidecar,
-            [string]$PidFile
+            [string]$PidFile,
+            [string]$LogDirectory
           )
           $env:SKILLGUARD_PARENT_PID = "$PID"
+          $env:SKILLGUARD_LOG_DIR = $LogDirectory
           $process = Start-Process -FilePath $Sidecar -ArgumentList "--desktop" -PassThru -WindowStyle Hidden
           Set-Content -Path $PidFile -Value $process.Id -NoNewline
           while ($true) {
@@ -160,7 +174,8 @@ jobs:
             "-ExecutionPolicy", "Bypass",
             "-File", $helper,
             "-Sidecar", $sidecar,
-            "-PidFile", $pidFile
+            "-PidFile", $pidFile,
+            "-LogDirectory", $logDirectory
           ) -PassThru -WindowStyle Hidden
           try {
             for ($attempt = 0; $attempt -lt 120; $attempt++) {

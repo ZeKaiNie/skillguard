@@ -22,6 +22,7 @@ New-Item -ItemType Directory -Force -Path $Output | Out-Null
 uv run --with pyinstaller pyinstaller `
     --clean `
     --onefile `
+    --noconsole `
     --name skillguard-backend `
     --paths (Join-Path $Root "backend") `
     (Join-Path $Root "desktop/sidecar_entry.py")
