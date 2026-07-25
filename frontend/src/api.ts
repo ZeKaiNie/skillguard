@@ -69,6 +69,11 @@ export interface AuditReport {
   content_changed?: boolean;
   changed_files?: string[];
   cache_hit?: boolean;
+  content_fingerprint?: {
+    skill_md: string;
+    files: Record<string, string>;
+    tree: string;
+  };
 }
 export interface DynamicReport {
   executed: boolean;
@@ -136,10 +141,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
   });
-  if (!response.ok)
-    throw new Error(
-      (await response.json().catch(() => ({}))).detail || `请求失败 (${response.status})`,
-    );
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    const detail = body.detail;
+    const message =
+      typeof detail === "string"
+        ? detail
+        : Array.isArray(detail?.reasons)
+          ? detail.reasons.map((reason: { message?: string }) => reason.message || "").join("；")
+          : `请求失败 (${response.status})`;
+    throw new Error(message);
+  }
   return response.json();
 }
 

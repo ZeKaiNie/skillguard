@@ -1,0 +1,221 @@
+import json
+from pathlib import Path
+
+import pytest
+from app.core.db import engine
+from app.main import app
+from app.models.db import Installation, Skill
+from app.routers import skills as skills_router
+from app.services.content_fingerprint import compute_content_fingerprint
+from fastapi.testclient import TestClient
+from sqlmodel import Session, delete, select
+
+
+def _report(root: Path, *, decision: str = "allow", risk_level: str = "safe") -> dict:
+    fingerprint = compute_content_fingerprint(root)
+    return {
+        "decision": decision,
+        "risk_level": risk_level,
+        "status": "static_only",
+        "content_hash": fingerprint["content_hash"],
+        "content_fingerprint": {
+            "skill_md": fingerprint["skill_md_hash"],
+            "files": fingerprint["file_hashes"],
+            "tree": fingerprint["tree_hash"],
+        },
+    }
+
+
+def _create_skill(
+    tmp_path: Path,
+    report: dict | None = None,
+    *,
+    decision: str = "allow",
+    risk_level: str = "safe",
+) -> Skill:
+    root = tmp_path / "skill"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "SKILL.md").write_text("# Install gate test\n", encoding="utf-8")
+    report = _report(root, decision=decision, risk_level=risk_level) if report is None else report
+    skill = Skill(
+        name=f"install-gate-{tmp_path.name}",
+        local_path=str(root),
+        content_hash=report.get("content_hash", ""),
+        skill_md_hash=report.get("content_fingerprint", {}).get("skill_md", ""),
+        file_hashes_json=json.dumps(report.get("content_fingerprint", {}).get("files", {})),
+        risk_level=report.get("risk_level", "unknown"),
+        audit_json=json.dumps(report),
+    )
+    with Session(engine) as session:
+        session.add(skill)
+        session.commit()
+        session.refresh(skill)
+        return skill
+
+
+@pytest.fixture(autouse=True)
+def clean_install_gate_records():
+    yield
+    with Session(engine) as session:
+        skill_ids = session.exec(
+            select(Skill.id).where(Skill.name.like("install-gate-%"))
+        ).all()
+        if skill_ids:
+            session.exec(delete(Installation).where(Installation.skill_id.in_(skill_ids)))
+        session.exec(delete(Skill).where(Skill.name.like("install-gate-%")))
+        session.commit()
+
+
+def _patch_provider(monkeypatch, target: Path):
+    monkeypatch.setattr(skills_router, "provider_paths", lambda *args: [target])
+
+
+def test_allow_skill_installs_without_force(tmp_path: Path, monkeypatch):
+    skill = _create_skill(tmp_path)
+    target = tmp_path / "agent-skills"
+    _patch_provider(monkeypatch, target)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/skills/{skill.id}/install",
+            json={"provider": "claude-code"},
+        )
+
+    assert response.status_code == 200
+    assert "force_override_reasons" not in response.json()
+    assert (target / skill.name / "SKILL.md").exists()
+
+
+def test_review_with_high_risk_level_does_not_require_force(tmp_path: Path, monkeypatch):
+    skill = _create_skill(tmp_path, decision="review", risk_level="high")
+    target = tmp_path / "agent-skills"
+    _patch_provider(monkeypatch, target)
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/skills/{skill.id}/install",
+            json={"provider": "claude-code"},
+        )
+
+    assert response.status_code == 200
+    assert "force_override_reasons" not in response.json()
+
+
+def test_deny_requires_force_and_force_response_explains_override(tmp_path: Path, monkeypatch):
+    skill = _create_skill(tmp_path, decision="deny", risk_level="high")
+    target = tmp_path / "agent-skills"
+    _patch_provider(monkeypatch, target)
+
+    with TestClient(app) as client:
+        blocked = client.post(
+            f"/api/skills/{skill.id}/install",
+            json={"provider": "claude-code"},
+        )
+        forced = client.post(
+            f"/api/skills/{skill.id}/install",
+            json={"provider": "claude-code", "force": True},
+        )
+
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["reasons"] == [
+        {"code": "deny", "message": "审计最终决策为 deny，必须显式 force 才能装载"}
+    ]
+    assert forced.status_code == 200
+    assert [item["code"] for item in forced.json()["force_override_reasons"]] == ["deny"]
+
+
+def test_critical_requires_force_even_when_decision_allows(tmp_path: Path, monkeypatch):
+    skill = _create_skill(tmp_path, risk_level="critical")
+    _patch_provider(monkeypatch, tmp_path / "agent-skills")
+
+    with TestClient(app) as client:
+        blocked = client.post(
+            f"/api/skills/{skill.id}/install",
+            json={"provider": "claude-code"},
+        )
+
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["reasons"][0]["code"] == "critical"
+
+
+def test_changed_disk_content_requires_reaudit(tmp_path: Path, monkeypatch):
+    skill = _create_skill(tmp_path)
+    Path(skill.local_path, "SKILL.md").write_text("# Changed after audit\n", encoding="utf-8")
+    _patch_provider(monkeypatch, tmp_path / "agent-skills")
+
+    with TestClient(app) as client:
+        response = client.post(
+            f"/api/skills/{skill.id}/install",
+            json={"provider": "claude-code"},
+        )
+        forced = client.post(
+            f"/api/skills/{skill.id}/install",
+            json={"provider": "claude-code", "force": True},
+        )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["reasons"][0]["code"] == "content_changed"
+    assert forced.status_code == 200
+    assert forced.json()["force_override_reasons"][0]["code"] == "content_changed"
+
+
+def test_unaudited_and_deep_unavailable_skills_are_not_clean(tmp_path: Path, monkeypatch):
+    unaudited = _create_skill(tmp_path / "unaudited", {})
+    unavailable = _create_skill(tmp_path / "unavailable")
+    with Session(engine) as session:
+        saved = session.get(Skill, unavailable.id)
+        report = json.loads(saved.audit_json)
+        report["status"] = "deep_unavailable"
+        saved.audit_json = json.dumps(report)
+        session.add(saved)
+        session.commit()
+    _patch_provider(monkeypatch, tmp_path / "agent-skills")
+
+    with TestClient(app) as client:
+        unaudited_response = client.post(
+            f"/api/skills/{unaudited.id}/install",
+            json={"provider": "claude-code"},
+        )
+        unavailable_response = client.post(
+            f"/api/skills/{unavailable.id}/install",
+            json={"provider": "claude-code"},
+        )
+
+    assert unaudited_response.status_code == 409
+    assert unaudited_response.json()["detail"]["reasons"][0]["code"] == "not_audited"
+    assert unavailable_response.status_code == 409
+    assert unavailable_response.json()["detail"]["reasons"][0]["code"] == "deep_unavailable"
+
+
+def test_generate_records_full_fingerprint_and_gate_detects_rug_pull(tmp_path: Path, monkeypatch):
+    library = tmp_path / "library"
+
+    async def fake_generate_json(prompt, settings):
+        return {
+            "name": "generated-install-gate",
+            "description": "generated test skill",
+            "content": "# Generated\n",
+        }
+
+    monkeypatch.setattr(skills_router, "ensure_library", lambda: library)
+    monkeypatch.setattr(skills_router, "generate_json", fake_generate_json)
+    target = tmp_path / "agent-skills"
+    _patch_provider(monkeypatch, target)
+
+    with TestClient(app) as client:
+        generated = client.post("/api/skills/generate", json={"description": "test"})
+        skill_id = generated.json()["id"]
+        detail = client.get(f"/api/skills/{skill_id}").json()
+        Path(detail["local_path"], "SKILL.md").write_text("# Generated but changed\n", encoding="utf-8")
+        install = client.post(
+            f"/api/skills/{skill_id}/install",
+            json={"provider": "claude-code"},
+        )
+
+    report = detail["audit"]
+    assert generated.status_code == 200
+    assert report["content_fingerprint"]["skill_md"]
+    assert report["content_fingerprint"]["tree"]
+    assert report["content_fingerprint"]["files"]["SKILL.md"]
+    assert install.status_code == 409
+    assert install.json()["detail"]["reasons"][0]["code"] == "content_changed"
