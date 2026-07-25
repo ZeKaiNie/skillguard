@@ -127,5 +127,5 @@ class DynamicAuditResult:
 
     @property
     def finding_texts(self) -> list[str]:
-        """把 findings 转成纯文本列表，方便塞进 SkillAuditResult.dynamic_findings"""
+        """把 findings 转成纯文本列表，方便写入动态审计报告"""
         return [f"[{f.severity}] {f.message}" for f in self.findings]
