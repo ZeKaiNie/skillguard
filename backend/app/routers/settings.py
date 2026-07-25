@@ -1,4 +1,6 @@
 """LLM 设置 API，返回时永远不回显完整 key。"""
+import logging
+
 import httpx
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -7,6 +9,7 @@ from ..core.config import LLMSettings, load_settings, save_settings
 from ..services.llm import test_connection
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+logger = logging.getLogger(__name__)
 
 
 def masked(value: str) -> str:
@@ -120,6 +123,7 @@ async def test_llm_connection(body: SettingsUpdate) -> ConnectionTestResponse:
             message=f"LLM 请求失败: {type(exc).__name__}",
         )
     except Exception:
+        logger.exception("LLM 连接测试失败")
         return ConnectionTestResponse(
             ok=False,
             error_type="unknown",
