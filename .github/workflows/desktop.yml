@@ -2,6 +2,18 @@ name: Desktop packages
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/desktop.yml"
+      - "backend/app/**"
+      - "frontend/src/**"
+      - "frontend/package.json"
+      - "frontend/package-lock.json"
+      - "frontend/vite.config.ts"
+      - "frontend/tsconfig*.json"
+      - "pyproject.toml"
+      - "uv.lock"
   push:
     tags:
       - "v*"
