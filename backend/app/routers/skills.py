@@ -13,8 +13,14 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.config import ensure_library, load_settings
 from ..core.db import get_session
-from ..models.db import Installation, Skill
+from ..models.db import FindingBaseline, Installation, Skill
 from ..services.audit_service import audit_directory
+from ..services.baseline_service import (
+    annotate_findings,
+    apply_baselines,
+    content_fingerprint_matches,
+    is_unsuppressible,
+)
 from ..services.content_fingerprint import (
     audit_cache_matches,
     changed_files,
@@ -58,6 +64,24 @@ class GenerateRequest(BaseModel):
 class PublishRequest(BaseModel):
     repo_url: str
     subdir: str | None = None
+
+
+class BaselineRequest(BaseModel):
+    finding_fingerprint: str
+
+
+def _report_with_baselines(
+    skill: Skill,
+    report: dict,
+    session: Session,
+    fingerprint: dict | None = None,
+) -> dict:
+    current = fingerprint or compute_content_fingerprint(Path(skill.local_path))
+    return apply_baselines(
+        report,
+        session.exec(select(FindingBaseline).where(FindingBaseline.skill_id == skill.id)).all(),
+        current_content_hash=current["content_hash"],
+    )
 
 
 def _install_gate_reasons(skill: Skill) -> list[dict[str, str]]:
@@ -144,6 +168,8 @@ def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
         else:
             audit.setdefault("content_changed", False)
             audit.setdefault("changed_files", [])
+        audit["raw_findings"] = annotate_findings(audit)
+        audit["findings"] = audit["raw_findings"]
         if existing:
             existing.description = audit.get("description", item.get("description", ""))
             existing.commit_sha = item.get("commit_sha", "")
@@ -219,10 +245,15 @@ def get_skill(skill_id: int, session: Session = Depends(get_session)):
     installations = session.exec(
         select(Installation).where(Installation.skill_id == skill_id)
     ).all()
+    report = json.loads(skill.audit_json or "{}")
+    try:
+        report = _report_with_baselines(skill, report, session)
+    except OSError:
+        pass
     return {
         **skill.model_dump(),
         "installations": [item.model_dump() for item in installations],
-        "audit": json.loads(skill.audit_json or "{}"),
+        "audit": report,
     }
 
 
@@ -264,7 +295,12 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
         force=request.force,
     )
     if cache_matches:
-        return {**cached, "cache_hit": True}
+        cached["cache_hit"] = True
+        report = _report_with_baselines(skill, cached, session, fingerprint)
+        skill.audit_json = json.dumps(report, ensure_ascii=False)
+        session.add(skill)
+        session.commit()
+        return report
     if request.mode == "deep":
         report = await run_in_threadpool(
             deep_audit_directory,
@@ -293,6 +329,7 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
     report["cache_hit"] = False
     report["content_changed"] = content_changed or skill.content_changed
     report["changed_files"] = current_changed_files or cached.get("changed_files", [])
+    report = _report_with_baselines(skill, report, session, fingerprint)
     skill.content_hash = fingerprint["content_hash"]
     skill.skill_md_hash = fingerprint["skill_md_hash"]
     skill.file_hashes_json = json.dumps(fingerprint["file_hashes"], ensure_ascii=False)
@@ -310,7 +347,174 @@ def get_audit(skill_id: int, session: Session = Depends(get_session)):
     skill = session.get(Skill, skill_id)
     if not skill:
         raise HTTPException(404, "技能不存在")
-    return json.loads(skill.audit_json or "{}")
+    report = json.loads(skill.audit_json or "{}")
+    if not report:
+        return report
+    try:
+        fingerprint = compute_content_fingerprint(Path(skill.local_path))
+    except OSError:
+        fingerprint = None
+    if fingerprint:
+        report = _report_with_baselines(skill, report, session, fingerprint)
+    return report
+
+
+@router.post("/{skill_id}/baselines")
+def approve_finding_baseline(
+    skill_id: int,
+    body: BaselineRequest,
+    session: Session = Depends(get_session),
+):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    try:
+        current = compute_content_fingerprint(Path(skill.local_path))
+    except OSError as exc:
+        raise HTTPException(
+            409,
+            {
+                "code": "content_unavailable",
+                "message": "无法读取技能当前内容，不能批准告警",
+            },
+        ) from exc
+    try:
+        report = json.loads(skill.audit_json or "{}")
+    except json.JSONDecodeError:
+        report = {}
+    if not isinstance(report, dict) or not content_fingerprint_matches(report, current):
+        raise HTTPException(
+            409,
+            {
+                "code": "content_changed",
+                "message": "技能内容已变化，必须先重新审计后才能批准告警",
+            },
+        )
+    findings = annotate_findings(report)
+    finding = next(
+        (
+            item
+            for item in findings
+            if item.get("finding_fingerprint") == body.finding_fingerprint
+        ),
+        None,
+    )
+    if finding is None:
+        raise HTTPException(
+            404,
+            {
+                "code": "finding_not_found",
+                "message": "当前审计报告中不存在这条告警，不能批准",
+            },
+        )
+    unsuppressible, reason = is_unsuppressible(finding, report)
+    if unsuppressible:
+        raise HTTPException(
+            409,
+            {
+                "code": "baseline_forbidden",
+                "reason": "unsuppressible",
+                "message": reason,
+            },
+        )
+    existing = session.exec(
+        select(FindingBaseline).where(
+            FindingBaseline.skill_id == skill_id,
+            FindingBaseline.finding_fingerprint == body.finding_fingerprint,
+            FindingBaseline.content_hash == current["content_hash"],
+            FindingBaseline.revoked_at.is_(None),
+        )
+    ).first()
+    if existing:
+        result = existing.model_dump()
+        result["active"] = True
+        return result
+    baseline = FindingBaseline(
+        skill_id=skill_id,
+        finding_fingerprint=body.finding_fingerprint,
+        content_hash=current["content_hash"],
+        content_fingerprint_json=json.dumps(
+            {
+                "skill_md": current["skill_md_hash"],
+                "files": current["file_hashes"],
+                "tree": current["tree_hash"],
+            },
+            ensure_ascii=False,
+        ),
+        category=str(finding.get("category", "")),
+        severity=str(finding.get("severity", "")),
+        message=str(finding.get("message", "")),
+        file_path=str(finding.get("file_path") or finding.get("file") or ""),
+        evidence=str(finding.get("evidence", "")),
+    )
+    session.add(baseline)
+    session.commit()
+    session.refresh(baseline)
+    result = baseline.model_dump()
+    result["active"] = True
+    return result
+
+
+@router.get("/{skill_id}/baselines")
+def list_finding_baselines(skill_id: int, session: Session = Depends(get_session)):
+    skill = session.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(404, "技能不存在")
+    try:
+        report = json.loads(skill.audit_json or "{}")
+    except json.JSONDecodeError:
+        report = {}
+    try:
+        current = compute_content_fingerprint(Path(skill.local_path))
+    except OSError:
+        current = None
+    current_hash = current["content_hash"] if current else ""
+    items = []
+    for baseline in session.exec(
+        select(FindingBaseline)
+        .where(FindingBaseline.skill_id == skill_id)
+        .order_by(FindingBaseline.approved_at.desc())
+    ).all():
+        current_content = bool(current_hash and baseline.content_hash == current_hash)
+        report_content = bool(
+            isinstance(report, dict)
+            and current
+            and content_fingerprint_matches(report, current)
+        )
+        result = baseline.model_dump()
+        result["active"] = (
+            baseline.revoked_at is None
+            and current_content
+            and report_content
+        )
+        result["content_status"] = (
+            "revoked"
+            if baseline.revoked_at is not None
+            else "current"
+            if result["active"]
+            else "expired"
+        )
+        items.append(result)
+    return items
+
+
+@router.delete("/{skill_id}/baselines/{baseline_id}")
+def revoke_finding_baseline(
+    skill_id: int,
+    baseline_id: int,
+    session: Session = Depends(get_session),
+):
+    baseline = session.get(FindingBaseline, baseline_id)
+    if not baseline or baseline.skill_id != skill_id:
+        raise HTTPException(404, "告警批准记录不存在")
+    if baseline.revoked_at is None:
+        baseline.revoked_at = datetime.now(timezone.utc)
+        session.add(baseline)
+        session.commit()
+        session.refresh(baseline)
+    result = baseline.model_dump()
+    result["active"] = False
+    return result
 
 
 @router.post("/{skill_id}/install")
@@ -368,11 +572,16 @@ def delete_skill(skill_id: int, session: Session = Depends(get_session)):
     installations = session.exec(
         select(Installation).where(Installation.skill_id == skill_id)
     ).all()
+    baselines = session.exec(
+        select(FindingBaseline).where(FindingBaseline.skill_id == skill_id)
+    ).all()
     for installation in installations:
         path = Path(installation.path)
         if path.exists():
             shutil.rmtree(path)
         session.delete(installation)
+    for baseline in baselines:
+        session.delete(baseline)
     local_path = Path(skill.local_path)
     if local_path.exists():
         shutil.rmtree(local_path)
@@ -413,6 +622,8 @@ async def generate_skill(body: GenerateRequest, session: Session = Depends(get_s
             "llm_enabled": False,
         }
     )
+    report["raw_findings"] = annotate_findings(report)
+    report["findings"] = report["raw_findings"]
     obj = Skill(name=name, description=draft.get("description", ""), local_path=str(target),
                 content_hash=fingerprint["content_hash"],
                 skill_md_hash=fingerprint["skill_md_hash"],

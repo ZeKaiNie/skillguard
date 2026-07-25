@@ -34,3 +34,18 @@ class Installation(SQLModel, table=True):
     scope: str
     path: str
     installed_at: datetime = Field(default_factory=now_utc)
+
+
+class FindingBaseline(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    skill_id: int = Field(index=True)
+    finding_fingerprint: str = Field(index=True)
+    content_hash: str
+    content_fingerprint_json: str = "{}"
+    category: str = ""
+    severity: str = ""
+    message: str = ""
+    file_path: str = ""
+    evidence: str = ""
+    approved_at: datetime = Field(default_factory=now_utc)
+    revoked_at: Optional[datetime] = None
