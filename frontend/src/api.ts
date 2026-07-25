@@ -35,6 +35,26 @@ export interface Finding {
   code_snippet?: string;
   remediation?: string;
   status?: string;
+  finding_fingerprint?: string;
+  baseline_id?: number;
+  baseline_content_hash?: string;
+  approved_at?: string;
+}
+export interface FindingBaseline {
+  id: number;
+  skill_id: number;
+  finding_fingerprint: string;
+  content_hash: string;
+  content_fingerprint_json: string;
+  category: string;
+  severity: string;
+  message: string;
+  file_path: string;
+  evidence: string;
+  approved_at: string;
+  revoked_at?: string | null;
+  active: boolean;
+  content_status?: "current" | "expired" | "revoked";
 }
 export interface AuditReport {
   skill_name: string;
@@ -44,6 +64,11 @@ export interface AuditReport {
   declared_capabilities: string[];
   actual_capabilities?: string[];
   findings: Finding[];
+  raw_findings?: Finding[];
+  visible_findings?: Finding[];
+  suppressed_findings?: Finding[];
+  suppressed_count?: number;
+  presentation_decision?: Decision;
   scanner_errors: string[];
   coverage?: string[];
   risk_score: number;
@@ -149,7 +174,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         ? detail
         : Array.isArray(detail?.reasons)
           ? detail.reasons.map((reason: { message?: string }) => reason.message || "").join("；")
-          : `请求失败 (${response.status})`;
+          : typeof detail?.message === "string"
+            ? detail.message
+            : `请求失败 (${response.status})`;
     throw new Error(message);
   }
   return response.json();
@@ -203,5 +230,13 @@ export const api = {
     request<object>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
   publish: (id: number, body: object) =>
     request<object>(`/api/skills/${id}/publish`, { method: "POST", body: JSON.stringify(body) }),
+  approveFinding: (id: number, findingFingerprint: string) =>
+    request<FindingBaseline>(`/api/skills/${id}/baselines`, {
+      method: "POST",
+      body: JSON.stringify({ finding_fingerprint: findingFingerprint }),
+    }),
+  baselines: (id: number) => request<FindingBaseline[]>(`/api/skills/${id}/baselines`),
+  revokeBaseline: (id: number, baselineId: number) =>
+    request<FindingBaseline>(`/api/skills/${id}/baselines/${baselineId}`, { method: "DELETE" }),
   systemStatus: () => request<SystemStatus>("/api/system/status"),
 };

@@ -26,6 +26,7 @@ export function SkillDetail() {
   const [message, setMessage] = useState("");
   const [dockerAvailable, setDockerAvailable] = useState<boolean | null>(null);
   const [runningMode, setRunningMode] = useState<"quick" | "deep" | null>(null);
+  const [baselineBusy, setBaselineBusy] = useState<string | null>(null);
 
   const load = async () => {
     if (!id) return;
@@ -64,6 +65,34 @@ export function SkillDetail() {
       setMessage((error as Error).message);
     } finally {
       setRunningMode(null);
+    }
+  };
+
+  const approveFinding = async (finding: AuditReport["findings"][number]) => {
+    if (!finding.finding_fingerprint) return;
+    setMessage("");
+    setBaselineBusy(finding.finding_fingerprint);
+    try {
+      await api.approveFinding(skill.id, finding.finding_fingerprint);
+      await load();
+    } catch (error) {
+      setMessage((error as Error).message);
+    } finally {
+      setBaselineBusy(null);
+    }
+  };
+
+  const revokeBaseline = async (finding: AuditReport["findings"][number]) => {
+    if (!finding.baseline_id) return;
+    setMessage("");
+    setBaselineBusy(finding.finding_fingerprint || String(finding.baseline_id));
+    try {
+      await api.revokeBaseline(skill.id, finding.baseline_id);
+      await load();
+    } catch (error) {
+      setMessage((error as Error).message);
+    } finally {
+      setBaselineBusy(null);
     }
   };
 
@@ -189,16 +218,44 @@ export function SkillDetail() {
       <div className="panel mt-5 p-5">
         <h2 className="mb-4 font-semibold text-white">
           安全发现{" "}
-          <span className="ml-2 text-xs text-slate-500">{report.findings?.length || 0} 项</span>
+          <span className="ml-2 text-xs text-slate-500">
+            {(report.visible_findings ?? report.findings)?.length || 0} 项可见
+          </span>
         </h2>
+        {report.suppressed_count ? (
+          <div className="mb-4 rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-200">
+            已抑制 {report.suppressed_count} 条经过批准的告警。原始审计决策仍为{" "}
+            <strong>{report.decision}</strong>，安装门禁不会因抑制而放宽。
+          </div>
+        ) : null}
         <div className="space-y-3">
-          {report.findings?.map((finding, index) => (
-            <FindingRow key={index} finding={finding} />
+          {(report.visible_findings ?? report.findings)?.map((finding, index) => (
+            <FindingRow
+              key={finding.finding_fingerprint || index}
+              finding={finding}
+              onApprove={approveFinding}
+              busy={baselineBusy === finding.finding_fingerprint}
+            />
           ))}
-          {!report.findings?.length && (
+          {!(report.visible_findings ?? report.findings)?.length && (
             <div className="py-8 text-center text-sm text-emerald-300">未发现已知安全问题</div>
           )}
         </div>
+        {report.suppressed_findings?.length ? (
+          <div className="mt-5 border-t border-line pt-5">
+            <h3 className="mb-3 text-sm font-semibold text-amber-200">已批准并抑制的告警</h3>
+            <div className="space-y-3">
+              {report.suppressed_findings.map((finding, index) => (
+                <FindingRow
+                  key={finding.finding_fingerprint || index}
+                  finding={finding}
+                  onRevoke={revokeBaseline}
+                  busy={baselineBusy === finding.finding_fingerprint}
+                />
+              ))}
+            </div>
+          </div>
+        ) : null}
       </div>
       {report.llm && (
         <div className="panel mt-5 p-5">
