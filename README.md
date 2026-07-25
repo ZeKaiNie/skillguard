@@ -117,16 +117,10 @@ uv sync --extra dev
 uv run pytest -q
 uv run ruff check backend scripts
 
-npm --prefix frontend install
-npm --prefix frontend run typecheck
-npm --prefix frontend run build
-npx --prefix frontend prettier --check "src/**/*.{ts,tsx,css}"
-```
-
-前端单独执行最后一条时，工作目录应为 `frontend`；从项目根目录也可以使用：
-
-```bash
 cd frontend
+npm install
+npm run typecheck
+npm run build
 npx prettier --check "src/**/*.{ts,tsx,css}"
 ```
 
