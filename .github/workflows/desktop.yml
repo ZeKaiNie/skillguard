@@ -3,6 +3,8 @@ name: Desktop packages
 on:
   workflow_dispatch:
   push:
+    branches:
+      - "devin/**"
     tags:
       - "v*"
 
