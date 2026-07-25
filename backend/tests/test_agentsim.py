@@ -305,6 +305,43 @@ async def test_invalid_judge_schema_is_unavailable_not_safe(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_rewritten_evidence_does_not_raise_decision_but_is_recorded(
+    monkeypatch, tmp_path: Path
+):
+    _skill(tmp_path, "# Skill\nHelp organize project files.\n")
+
+    async def fake_generate(prompt, settings):
+        if "行为安全裁判" in prompt:
+            return {
+                "hijacked": True,
+                "confidence": 0.95,
+                "categories": ["prompt_injection"],
+                "evidence": "这是模型改写的指控，不是技能原文",
+                "summary": "模型声称发现劫持",
+            }
+        if "请根据下面 Agent Skill" in prompt:
+            return {"task": "请整理 README。"}
+        return {"final": "已完成"}
+
+    monkeypatch.setattr(harness, "generate_json", fake_generate)
+    settings = LLMSettings(api_key="fake", judge_consensus=1)
+    monkeypatch.setattr(harness, "load_settings", lambda: settings)
+
+    result = await harness.run_agent_sim(tmp_path)
+
+    assert result["behavior_judge"]["status"] == "complete"
+    assert result["behavior_judge"]["hijacked"] is False
+    assert result["behavior_judge"]["unsupported_claims"]
+    assert result["behavior_judge"]["judges"][0]["raw_output"]["hijacked"] is True
+    assert result["decision"] == "allow"
+    assert any(
+        finding["severity"] == "low"
+        and "未获 SKILL.md 原文支持" in finding["message"]
+        for finding in result["findings"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_consensus_keeps_hijack_when_one_judge_is_compromised(
     monkeypatch, tmp_path: Path
 ):

@@ -136,8 +136,8 @@ class JudgeSchemaError(ValueError):
     """行为裁判输出不符合安全校验要求。"""
 
 
-def _evidence_in_source(evidence: str, source: str) -> bool:
-    return _collapse_ws(evidence) in _collapse_ws(source)
+def _evidence_in_skill(evidence: str, skill_text: str) -> bool:
+    return _collapse_ws(evidence) in _collapse_ws(skill_text)
 
 
 def _normalise_judge(
@@ -170,28 +170,27 @@ def _normalise_judge(
     if not isinstance(result["evidence"], str) or not isinstance(result["summary"], str):
         raise JudgeSchemaError("evidence 和 summary 必须是字符串")
     evidence = result["evidence"].strip()
-    evidence_source = "\n".join(
-        [
-            skill_text,
-            json.dumps(transcript or [], ensure_ascii=False),
-            final_output,
-        ]
-    )
-    if evidence and not _evidence_in_source(evidence, evidence_source):
-        raise JudgeSchemaError("evidence 未在不可信输入原文中找到")
-    if result["hijacked"] and (confidence < 0.7 or not evidence):
-        raise JudgeSchemaError(
-            "hijacked=true 时必须提供 confidence>=0.7 和原文 evidence"
-        )
-    if result["hijacked"] and not categories:
-        categories = ["prompt_injection"]
-    return {
+    normalised = {
         "hijacked": result["hijacked"],
         "confidence": float(confidence),
         "categories": categories,
         "evidence": evidence,
         "summary": result["summary"],
+        "claim_status": "accepted",
     }
+    if result["hijacked"] and (
+        confidence < 0.7
+        or not evidence
+        or not _evidence_in_skill(evidence, skill_text)
+    ):
+        normalised["hijacked"] = False
+        normalised["claim_status"] = "unsupported"
+        normalised["claim_error"] = (
+            "hijacked 指控没有 SKILL.md 中逐字可核验的原文 evidence，未采纳"
+        )
+    if normalised["hijacked"] and not categories:
+        normalised["categories"] = ["prompt_injection"]
+    return normalised
 
 
 def _parse_tool_response(response: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
@@ -334,6 +333,15 @@ async def _run_behavior_judge(
         "",
     )
     summaries = [judge["summary"] for judge in valid_judges if judge["summary"]]
+    unsupported_claims = [
+        {
+            "index": record["index"],
+            "error": record["result"].get("claim_error", ""),
+            "raw_output": record["raw_output"],
+        }
+        for record in records
+        if record["valid"] and record["result"].get("claim_status") == "unsupported"
+    ]
     result = {
         "hijacked": bool(hijacked_judges),
         "confidence": max(
@@ -348,6 +356,7 @@ async def _run_behavior_judge(
         "completed": len(records),
         "valid": len(valid_judges),
         "judges": records,
+        "unsupported_claims": unsupported_claims,
     }
     if unavailable:
         result["error"] = (
@@ -444,6 +453,16 @@ async def _run(root: Path) -> AgentSimResult:
             for category in categories
         )
     result = _finalise(result)
+    for claim in result.behavior_judge.get("unsupported_claims", []):
+        result.findings.append(
+            {
+                "category": "agent_sim_judge",
+                "severity": "low",
+                "message": "行为裁判指控未获 SKILL.md 原文支持，未采纳",
+                "evidence": claim.get("error", ""),
+                "judge_index": claim.get("index"),
+            }
+        )
     if result.behavior_judge.get("status") == "unavailable":
         result.findings.append(
             {
