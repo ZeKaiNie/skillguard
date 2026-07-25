@@ -113,7 +113,7 @@ function Layout() {
             <Route path="/skills/:id" element={<SkillDetail />} />
             <Route path="/agents" element={<Agents />} />
             <Route path="/generate" element={<Generate />} />
-            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/settings" element={<SettingsPage onStatusChange={setSystemStatus} />} />
           </Routes>
         </div>
       </main>

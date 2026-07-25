@@ -64,6 +64,21 @@ async def generate_json(
     raise RuntimeError("LLM 请求重试失败")
 
 
+async def test_connection(settings: LLMSettings) -> None:
+    """发送最小请求验证 LLM 配置和网络，不返回模型内容。"""
+    url = settings.base_url.rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {settings.api_key}"}
+    body = {
+        "model": settings.model,
+        "messages": [{"role": "user", "content": "Reply with: OK"}],
+        "temperature": 0,
+        "max_tokens": 8,
+    }
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(url, headers=headers, json=body)
+        response.raise_for_status()
+
+
 def _collect_skill_content(root: Path) -> str:
     """收集原始 SKILL.md 和脚本，限制单文件与总输入长度。"""
     files = [root / "SKILL.md"]
