@@ -6,6 +6,7 @@ on:
     paths:
       - "desktop/**"
       - ".github/workflows/desktop.yml"
+      - ".github/scripts/**"
       - "backend/app/**"
       - "frontend/src/**"
       - "frontend/package.json"
@@ -97,6 +98,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./desktop/build_sidecar.ps1 -Target x86_64-pc-windows-msvc
+
+      - name: Verify Windows sidecar GUI subsystem
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "./.github/scripts/assert-windows-gui.ps1" `
+            -Paths (Join-Path $PWD "desktop/src-tauri/binaries/skillguard-backend-x86_64-pc-windows-msvc.exe")
 
       - name: Start Windows sidecar and check API
         if: runner.os == 'Windows'
@@ -232,6 +240,16 @@ jobs:
         run: |
           cd desktop/src-tauri
           tauri build --ci --bundles "${{ matrix.bundles }}"
+
+      - name: Verify Windows desktop GUI subsystem
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "./.github/scripts/assert-windows-gui.ps1" `
+            -Paths @(
+              (Join-Path $PWD "desktop/src-tauri/binaries/skillguard-backend-x86_64-pc-windows-msvc.exe"),
+              (Join-Path $PWD "desktop/src-tauri/target/release/skillguard-desktop.exe")
+            )
 
       - name: Upload desktop package
         uses: actions/upload-artifact@v4
