@@ -1,0 +1,167 @@
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }} desktop package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: skillguard-linux-deb
+            bundles: deb
+            package-path: desktop/src-tauri/target/release/bundle/deb/*.deb
+          - os: windows-latest
+            artifact: skillguard-windows-installers
+            bundles: msi,nsis
+            package-path: |
+              desktop/src-tauri/target/release/bundle/msi/*.msi
+              desktop/src-tauri/target/release/bundle/nsis/*.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            file \
+            libayatana-appindicator3-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install backend dependencies
+        run: uv sync --extra dev
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: npm ci --prefix frontend
+
+      - name: Build frontend
+        shell: bash
+        run: npm run build --prefix frontend
+
+      - name: Build Linux sidecar
+        if: runner.os == 'Linux'
+        run: ./desktop/build_sidecar.sh x86_64-unknown-linux-gnu
+
+      - name: Build Windows sidecar
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./desktop/build_sidecar.ps1 -Target x86_64-pc-windows-msvc
+
+      - name: Start Windows sidecar and check API
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sidecar = Join-Path $PWD "desktop/src-tauri/binaries/skillguard-backend-x86_64-pc-windows-msvc.exe"
+          $process = Start-Process -FilePath $sidecar -ArgumentList "--desktop" -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 120; $attempt++) {
+              if ($process.HasExited) {
+                throw "sidecar exited before becoming ready (code $($process.ExitCode))"
+              }
+              try {
+                $health = Invoke-RestMethod "http://127.0.0.1:8000/api/health" -TimeoutSec 2
+                $status = Invoke-RestMethod "http://127.0.0.1:8000/api/system/status" -TimeoutSec 2
+                if ($health.status -eq "ok" -and $health.service -eq "skillguard" -and
+                    $null -ne $status.docker_available -and $null -ne $status.llm_configured) {
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+            if (-not $ready) {
+              throw "sidecar did not pass /api/health and /api/system/status checks"
+            }
+            Write-Host "Windows sidecar API checks passed"
+          } finally {
+            if (-not $process.HasExited) {
+              Stop-Process -Id $process.Id -Force
+            }
+            Wait-Process -Id $process.Id -Timeout 10 -ErrorAction SilentlyContinue
+          }
+
+      - name: Install Tauri CLI
+        shell: bash
+        run: npm install --global @tauri-apps/cli@2
+
+      - name: Build desktop bundle
+        shell: bash
+        run: |
+          cd desktop/src-tauri
+          tauri build --ci --bundles "${{ matrix.bundles }}"
+
+      - name: Upload desktop package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.package-path }}
+          if-no-files-found: error
+
+  release:
+    name: Attach packages to release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: skillguard-linux-deb
+          path: release
+
+      - name: Download Windows installers
+        uses: actions/download-artifact@v4
+        with:
+          name: skillguard-windows-installers
+          path: release
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/**/*

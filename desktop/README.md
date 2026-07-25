@@ -30,7 +30,7 @@ npm --prefix frontend run dev
 ## 构建 sidecar
 
 PyInstaller 生成的文件名必须带 Rust target triple，Tauri 才会把它识别为
-external binary：
+`externalBin`。脚本会把依赖、源码路径和输出目录处理成与平台匹配的产物：
 
 ```bash
 ./desktop/build_sidecar.sh
@@ -38,11 +38,21 @@ external binary：
 # desktop/src-tauri/binaries/skillguard-backend-x86_64-unknown-linux-gnu
 ```
 
+Windows 使用等价的 PowerShell 脚本，并且必须保留 `.exe` 扩展名：
+
+```powershell
+.\desktop\build_sidecar.ps1 -Target x86_64-pc-windows-msvc
+# desktop\src-tauri\binaries\skillguard-backend-x86_64-pc-windows-msvc.exe
+```
+
+`tauri.conf.json` 中的 `externalBin` 保持不带 target 和扩展名；Tauri 会按照当前
+平台寻找上述 target triple 文件。不要把 Linux sidecar 复制到 Windows 包中。
+
 然后构建桌面包：
 
 ```bash
 cd desktop/src-tauri
-cargo tauri build
+cargo tauri build --bundles deb
 ```
 
 默认产物位于：
@@ -60,22 +70,30 @@ Windows 构建需要在 Windows 主机或 Windows CI runner 上进行，不能�
 PyInstaller 生成的二进制。PowerShell 中执行：
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install .
-pip install pyinstaller
-pyinstaller --clean --onefile --name skillguard-backend `
-  --paths backend desktop\sidecar_entry.py
-New-Item -ItemType Directory -Force desktop\src-tauri\binaries
-Copy-Item dist\skillguard-backend.exe `
-  desktop\src-tauri\binaries\skillguard-backend-x86_64-pc-windows-msvc.exe
+uv sync --extra dev
+npm ci --prefix frontend
+npm install --global @tauri-apps/cli@2
+.\desktop\build_sidecar.ps1 -Target x86_64-pc-windows-msvc
 cd desktop\src-tauri
-cargo tauri build
+tauri build --bundles msi,nsis
 ```
 
-如果项目使用 `uv` 管理依赖，也可以将 `pip install -r requirements.txt` 替换为
-安装根目录 `pyproject.toml` 中的运行依赖。Windows runner 还需要安装 WebView2
-和 Rust MSVC 工具链。
+`windows-latest` runner 已提供 WebView2、Rust MSVC 工具链和 PowerShell。仓库中的
+`.github/workflows/desktop.yml` 会在构建安装包前直接启动
+`skillguard-backend-*-pc-windows-msvc.exe`，检查：
+
+```text
+GET /api/health
+GET /api/system/status
+```
+
+检查完成后无论成功或失败都会终止 sidecar。sidecar 自己每秒检查父进程 PID；桌面壳
+异常退出时会主动退出，Tauri 退出事件也会调用跨平台的 `CommandChild::kill` 清理它。
+sidecar 只绑定 `127.0.0.1:8000`，不会对外监听。
+
+工作流会上传 MSI 和 NSIS 安装包 artifact；打 `v*` tag 时还会自动附加到 GitHub
+Release。GitHub Actions 只能验证安装包文件已经生成，不能在 runner 中替用户完成
+交互式安装、桌面启动和卸载验证。
 
 ## 状态接口
 

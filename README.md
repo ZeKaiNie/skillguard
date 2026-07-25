@@ -20,6 +20,7 @@ frontend/
 desktop/
 ├── sidecar_entry.py                    PyInstaller 后端 sidecar 入口
 ├── build_sidecar.sh                    sidecar 构建脚本
+├── build_sidecar.ps1                   Windows sidecar 构建脚本
 └── src-tauri/                           Tauri 2 窗口、托盘和 sidecar 生命周期
 ```
 
@@ -95,11 +96,22 @@ LLM 设置保存在 `~/.skillguard/config.json`，默认模型为
 cd desktop/src-tauri
 cargo tauri dev
 # Linux 发布包
-cargo tauri build
+cargo tauri build --bundles deb
 ```
 
-Linux 默认构建 deb；Windows 构建需要 Windows 主机或 CI runner，具体 sidecar 步骤见
+Windows 构建需要 Windows 主机或 CI runner，使用
+`desktop/build_sidecar.ps1` 生成带 `x86_64-pc-windows-msvc` target triple 的 `.exe`
+sidecar，再执行 `tauri build --bundles msi,nsis`。完整步骤和生命周期说明见
 `desktop/README.md`。
+
+## GitHub Actions
+
+- `.github/workflows/quality.yml`：每个 Pull Request，以及 push 到 `main` 时运行后端
+  pytest/Ruff 和前端 typecheck/build/Prettier。
+- `.github/workflows/desktop.yml`：手动触发或 push `v*` tag 时，在 Linux 构建 deb，在
+  Windows 构建 MSI/NSIS；Windows runner 会先启动 sidecar 并验证
+  `/api/health`、`/api/system/status`，再上传安装包 artifact。tag 构建还会把这些
+  文件附加到 GitHub Release。
 
 ## API 功能
 

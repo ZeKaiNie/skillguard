@@ -8,7 +8,7 @@ from app.main import app
 
 
 def _watch_parent() -> None:
-    """桌面壳异常退出时，让孤儿 sidecar 自行退出。"""
+    """桌面壳异常退出时，让孤儿 sidecar 自行退出（Windows/Linux 通用）。"""
     parent_pid = os.getppid()
     while True:
         time.sleep(1)
