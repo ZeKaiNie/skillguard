@@ -104,6 +104,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $sidecar = Join-Path $PWD "desktop/src-tauri/binaries/skillguard-backend-x86_64-pc-windows-msvc.exe"
+          $env:SKILLGUARD_PARENT_PID = "$PID"
           $process = Start-Process -FilePath $sidecar -ArgumentList "--desktop" -PassThru -WindowStyle Hidden
           try {
             $ready = $false
@@ -147,6 +148,7 @@ jobs:
             [string]$Sidecar,
             [string]$PidFile
           )
+          $env:SKILLGUARD_PARENT_PID = "$PID"
           $process = Start-Process -FilePath $Sidecar -ArgumentList "--desktop" -PassThru -WindowStyle Hidden
           Set-Content -Path $PidFile -Value $process.Id -NoNewline
           while ($true) {

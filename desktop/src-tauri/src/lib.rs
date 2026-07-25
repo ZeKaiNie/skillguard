@@ -28,7 +28,9 @@ fn backend_ready() -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
         return false;
     };
-    stream.set_read_timeout(Some(Duration::from_millis(700))).ok();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .ok();
     use std::io::{Read, Write};
     if stream
         .write_all(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -49,6 +51,7 @@ fn start_backend(app: &tauri::AppHandle) -> tauri::Result<()> {
             tauri::Error::Setup(error.into())
         })?
         .args(["--desktop"])
+        .env("SKILLGUARD_PARENT_PID", std::process::id().to_string())
         .spawn()
         .map_err(|error| {
             let error: Box<dyn std::error::Error> = Box::new(error);

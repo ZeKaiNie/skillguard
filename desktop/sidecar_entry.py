@@ -19,22 +19,32 @@ def _watch_parent_unix() -> None:
 def _watch_parent_windows() -> None:
     """通过父进程句柄等待桌面壳退出。"""
     import ctypes
+    import sys
+    from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_bool, ctypes.c_uint]
-    kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-    kernel32.WaitForSingleObject.restype = ctypes.c_uint
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_bool
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
 
     wait_object_0 = 0x00000000
     wait_failed = 0xFFFFFFFF
+    process_query_limited_information = 0x1000
     synchronize = 0x00100000
-    parent_pid = os.getppid()
-    handle = kernel32.OpenProcess(synchronize, False, parent_pid)
+    configured_pid = os.environ.get("SKILLGUARD_PARENT_PID")
+    parent_pid = int(configured_pid) if configured_pid else os.getppid()
+    handle = kernel32.OpenProcess(
+        process_query_limited_information | synchronize,
+        False,
+        parent_pid,
+    )
     if not handle:
-        return
+        error = ctypes.WinError(ctypes.get_last_error())
+        print(f"无法打开桌面壳父进程句柄: {error}", file=sys.stderr, flush=True)
+        os._exit(1)
 
     try:
         while True:
@@ -42,7 +52,9 @@ def _watch_parent_windows() -> None:
             if result == wait_object_0:
                 os._exit(0)
             if result == wait_failed:
-                return
+                error = ctypes.WinError(ctypes.get_last_error())
+                print(f"等待桌面壳父进程失败: {error}", file=sys.stderr, flush=True)
+                os._exit(1)
     finally:
         kernel32.CloseHandle(handle)
 
