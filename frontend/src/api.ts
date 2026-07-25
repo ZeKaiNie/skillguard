@@ -152,6 +152,17 @@ export interface AgentSimReport {
     categories: string[];
     evidence: string;
     summary: string;
+    status?: "complete" | "unavailable";
+    requested?: number;
+    completed?: number;
+    valid?: number;
+    judges?: Array<{
+      index: number;
+      valid: boolean;
+      raw_output?: Record<string, unknown> | null;
+      result?: Record<string, unknown>;
+      error?: string;
+    }>;
     error?: string;
   } | null;
 }
@@ -225,7 +236,10 @@ export const api = {
   generate: (body: object) =>
     request<Skill>("/api/skills/generate", { method: "POST", body: JSON.stringify(body) }),
   approve: (id: number) => request<Skill>(`/api/skills/${id}/approve`, { method: "POST" }),
-  settings: () => request<{ base_url: string; model: string; api_key: string }>("/api/settings"),
+  settings: () =>
+    request<{ base_url: string; model: string; api_key: string; judge_consensus: number }>(
+      "/api/settings",
+    ),
   saveSettings: (body: object) =>
     request<object>("/api/settings", { method: "PUT", body: JSON.stringify(body) }),
   publish: (id: number, body: object) =>
