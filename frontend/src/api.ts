@@ -168,8 +168,18 @@ export interface AgentSimReport {
 }
 export interface Provider {
   provider: string;
-  paths: { scope: string; path: string }[];
+  paths: { scope: string; path: string; source_type?: "external" | "plugin" | "builtin" }[];
   skills: string[];
+  discovered_skills: {
+    name: string;
+    path: string;
+    skill_file: string;
+    scope: string;
+    source_type: "external" | "plugin" | "builtin";
+    source_root: string;
+  }[];
+  install_targets: { scope: string; path: string; default: boolean }[];
+  scan_errors: string[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
