@@ -54,9 +54,16 @@ def audit_cache_matches(
     force: bool = False,
 ) -> bool:
     """判断审计报告是否可按内容指纹复用。"""
-    return (
-        not force
-        and report.get("content_hash") == fingerprint.get("content_hash")
-        and report.get("mode", "quick") == mode
-        and bool(report.get("llm_enabled", False)) == use_llm
-    )
+    if force or report.get("content_hash") != fingerprint.get("content_hash"):
+        return False
+    if report.get("mode", "quick") != mode:
+        return False
+    if use_llm:
+        # 旧版本会在 LLM 异常后仍写入 llm_enabled=true；这类报告不能缓存，
+        # 否则修复配置后重试也不会再次发起请求。
+        return (
+            bool(report.get("llm_enabled"))
+            and isinstance(report.get("llm"), dict)
+            and not report.get("llm_error")
+        )
+    return not bool(report.get("llm_enabled", False))
