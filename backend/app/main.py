@@ -1,4 +1,5 @@
 """FastAPI 应用入口。"""
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -12,7 +13,14 @@ from .routers.settings import router as settings_router
 from .routers.skills import router as skills_router
 from .routers.system import router as system_router
 
-app = FastAPI(title="SkillGuard", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="SkillGuard", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -30,11 +38,6 @@ app.include_router(skills_router)
 app.include_router(settings_router)
 app.include_router(providers_router)
 app.include_router(system_router)
-
-
-@app.on_event("startup")
-def startup():
-    init_db()
 
 
 @app.get("/api/health")

@@ -32,7 +32,7 @@ export function SettingsPage() {
       <PageTitle
         eyebrow="SYSTEM CONFIGURATION"
         title="设置"
-        subtitle="配置用于深度审计与技能生成的 OpenAI 兼容模型。"
+        subtitle="配置用于深度审计与技能生成的 DeepSeek 模型。"
       />
       <div className="panel max-w-3xl p-6">
         <div className="space-y-5">
@@ -42,7 +42,7 @@ export function SettingsPage() {
               className="field"
               value={form.base_url}
               onChange={(event) => setForm({ ...form, base_url: event.target.value })}
-              placeholder="https://api.openai.com/v1"
+              placeholder="https://api.deepseek.com/v1"
             />
           </label>
           <label className="block">
@@ -51,7 +51,7 @@ export function SettingsPage() {
               className="field"
               value={form.model}
               onChange={(event) => setForm({ ...form, model: event.target.value })}
-              placeholder="gpt-4o-mini"
+              placeholder="deepseek-v4-pro"
             />
           </label>
           <label className="block">
@@ -73,7 +73,6 @@ export function SettingsPage() {
             <div className="mb-3 text-xs font-medium text-slate-400">常见预设</div>
             <div className="flex flex-wrap gap-2 text-xs">
               {[
-                "OpenAI · https://api.openai.com/v1",
                 "DeepSeek · https://api.deepseek.com/v1",
                 "Ollama · http://localhost:11434/v1",
                 "vLLM · http://localhost:8000/v1",
