@@ -87,9 +87,10 @@ GET /api/health
 GET /api/system/status
 ```
 
-检查完成后无论成功或失败都会终止 sidecar。sidecar 自己每秒检查父进程 PID；桌面壳
-异常退出时会主动退出，Tauri 退出事件也会调用跨平台的 `CommandChild::kill` 清理它。
-sidecar 只绑定 `127.0.0.1:8000`，不会对外监听。
+检查完成后无论成功或失败都会终止 sidecar。Linux 端 sidecar 通过父进程 PID 轮询退出；
+Windows 端 sidecar 会持有桌面壳进程句柄并等待它退出。桌面壳正常退出时，Tauri 退出
+事件会调用 `CommandChild::kill` 清理子进程。sidecar 只绑定 `127.0.0.1:8000`，
+不会对外监听。
 
 工作流会上传 MSI 和 NSIS 安装包 artifact；打 `v*` tag 时还会自动附加到 GitHub
 Release。GitHub Actions 只能验证安装包文件已经生成，不能在 runner 中替用户完成

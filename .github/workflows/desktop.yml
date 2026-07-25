@@ -3,8 +3,6 @@ name: Desktop packages
 on:
   workflow_dispatch:
   push:
-    branches:
-      - "devin/**"
     tags:
       - "v*"
 
@@ -53,8 +51,6 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - name: Install Linux Tauri dependencies
         if: runner.os == 'Linux'
@@ -124,6 +120,78 @@ jobs:
               Stop-Process -Id $process.Id -Force
             }
             Wait-Process -Id $process.Id -Timeout 10 -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify Windows orphan cleanup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sidecar = Join-Path $PWD "desktop/src-tauri/binaries/skillguard-backend-x86_64-pc-windows-msvc.exe"
+          $pidFile = Join-Path $env:RUNNER_TEMP "skillguard-sidecar.pid"
+          $helper = Join-Path $env:RUNNER_TEMP "skillguard-sidecar-helper.ps1"
+          @'
+          param(
+            [string]$Sidecar,
+            [string]$PidFile
+          )
+          $process = Start-Process -FilePath $Sidecar -ArgumentList "--desktop" -PassThru -WindowStyle Hidden
+          Set-Content -Path $PidFile -Value $process.Id -NoNewline
+          while ($true) {
+            Start-Sleep -Seconds 1
+          }
+          '@ | Set-Content -Path $helper -Encoding UTF8
+          $parent = Start-Process -FilePath powershell -ArgumentList @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", $helper,
+            "-Sidecar", $sidecar,
+            "-PidFile", $pidFile
+          ) -PassThru -WindowStyle Hidden
+          try {
+            for ($attempt = 0; $attempt -lt 120; $attempt++) {
+              if (Test-Path $pidFile) {
+                break
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            if (-not (Test-Path $pidFile)) {
+              throw "helper did not write sidecar pid"
+            }
+            $sidecarPid = [int](Get-Content $pidFile)
+            for ($attempt = 0; $attempt -lt 120; $attempt++) {
+              try {
+                $health = Invoke-RestMethod "http://127.0.0.1:8000/api/health" -TimeoutSec 2
+                if ($health.status -eq "ok" -and $health.service -eq "skillguard") {
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 250
+              }
+            }
+            Stop-Process -Id $parent.Id -Force
+            for ($attempt = 0; $attempt -lt 120; $attempt++) {
+              if (-not (Get-Process -Id $sidecarPid -ErrorAction SilentlyContinue)) {
+                break
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            if (Get-Process -Id $sidecarPid -ErrorAction SilentlyContinue) {
+              throw "sidecar process still alive after parent exit"
+            }
+            try {
+              Invoke-RestMethod "http://127.0.0.1:8000/api/health" -TimeoutSec 2 | Out-Null
+              throw "sidecar port still reachable after parent exit"
+            } catch {
+              Write-Host "Windows orphan cleanup check passed"
+            }
+          } finally {
+            if ($sidecarPid -and (Get-Process -Id $sidecarPid -ErrorAction SilentlyContinue)) {
+              Stop-Process -Id $sidecarPid -Force
+            }
+            if (Get-Process -Id $parent.Id -ErrorAction SilentlyContinue) {
+              Stop-Process -Id $parent.Id -Force
+            }
           }
 
       - name: Install Tauri CLI
