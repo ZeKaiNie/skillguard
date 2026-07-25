@@ -13,6 +13,25 @@ const providers = {
   windsurf: "Windsurf",
 };
 
+function installGateReasons(skill: Skill): string[] {
+  const report = skill.audit;
+  if (!report?.decision) return ["技能尚未完成审计，请先执行审计后再装载"];
+  const reasons: string[] = [];
+  if (report.status === "deep_unavailable") {
+    reasons.push("深度审计未完成（Docker 不可用），不能按干净审计结果放行");
+  }
+  if (!report.content_fingerprint) {
+    reasons.push("审计报告没有完整内容指纹，请先重新审计");
+  }
+  if (report.decision === "deny") {
+    reasons.push("审计最终决策为 deny");
+  }
+  if (report.risk_level === "critical") {
+    reasons.push("技能风险等级为 critical");
+  }
+  return reasons;
+}
+
 export function InstallModal({ skill, close }: { skill: Skill; close: () => void }) {
   const navigate = useNavigate();
   const [provider, setProvider] = useState("claude-code");
@@ -21,10 +40,17 @@ export function InstallModal({ skill, close }: { skill: Skill; close: () => void
   const [force, setForce] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const gateReasons = installGateReasons(skill);
 
   const submit = async () => {
-    if ((skill.risk_level === "high" || skill.risk_level === "critical") && !force) {
-      if (!confirm("该技能为高风险，确认强制装载？")) return;
+    if (gateReasons.length > 0 && !force) {
+      if (
+        !confirm(
+          `该技能存在安装门禁原因：\n${gateReasons.map((reason) => `· ${reason}`).join("\n")}\n\n确认使用 force 强制装载？`,
+        )
+      ) {
+        return;
+      }
     }
     setBusy(true);
     try {
@@ -69,14 +95,24 @@ export function InstallModal({ skill, close }: { skill: Skill; close: () => void
             onChange={(event) => setProjectPath(event.target.value)}
           />
         )}
-        {(skill.risk_level === "high" || skill.risk_level === "critical") && (
+        {gateReasons.length > 0 && (
+          <div className="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-200">
+            <div className="font-semibold">安装需要显式确认</div>
+            <ul className="mt-2 list-disc space-y-1 pl-4">
+              {gateReasons.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {gateReasons.length > 0 && (
           <label className="flex gap-2 text-xs text-amber-300">
             <input
               type="checkbox"
               checked={force}
               onChange={(event) => setForce(event.target.checked)}
             />
-            我理解风险并确认强制装载
+            我理解上述原因并确认强制装载
           </label>
         )}
         {message && <p className="text-xs text-rose-300">{message}</p>}

@@ -1,5 +1,4 @@
 """技能库、导入、审计、安装和生成 API。"""
-import hashlib
 import json
 import shutil
 import subprocess
@@ -59,6 +58,73 @@ class GenerateRequest(BaseModel):
 class PublishRequest(BaseModel):
     repo_url: str
     subdir: str | None = None
+
+
+def _install_gate_reasons(skill: Skill) -> list[dict[str, str]]:
+    """返回安装前必须显式确认的原因。"""
+    try:
+        report = json.loads(skill.audit_json or "{}")
+    except json.JSONDecodeError:
+        report = {}
+    reasons: list[dict[str, str]] = []
+
+    if not isinstance(report, dict) or not report.get("decision"):
+        reasons.append(
+            {
+                "code": "not_audited",
+                "message": "技能尚未完成审计，请先执行审计后再装载",
+            }
+        )
+        return reasons
+
+    if report.get("status") == "deep_unavailable":
+        reasons.append(
+            {
+                "code": "deep_unavailable",
+                "message": "深度审计未完成（Docker 不可用），不能按干净审计结果放行",
+            }
+        )
+
+    try:
+        current = compute_content_fingerprint(Path(skill.local_path))
+    except OSError:
+        current = None
+    recorded = report.get("content_fingerprint")
+    if not current or not isinstance(recorded, dict):
+        reasons.append(
+            {
+                "code": "fingerprint_missing",
+                "message": "审计报告没有完整内容指纹，请先重新审计",
+            }
+        )
+    elif (
+        recorded.get("skill_md") != current["skill_md_hash"]
+        or recorded.get("files") != current["file_hashes"]
+        or recorded.get("tree") != current["tree_hash"]
+        or report.get("content_hash") != current["content_hash"]
+    ):
+        reasons.append(
+            {
+                "code": "content_changed",
+                "message": "磁盘内容与审计报告指纹不一致，可能发生 rug-pull，请先重新审计",
+            }
+        )
+
+    if report.get("decision") == "deny":
+        reasons.append(
+            {
+                "code": "deny",
+                "message": "审计最终决策为 deny，必须显式 force 才能装载",
+            }
+        )
+    if report.get("risk_level") == "critical":
+        reasons.append(
+            {
+                "code": "critical",
+                "message": "技能风险等级为 critical，必须显式 force 才能装载",
+            }
+        )
+    return reasons
 
 
 def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
@@ -252,8 +318,16 @@ def install_skill(skill_id: int, body: InstallRequest, session: Session = Depend
     skill = session.get(Skill, skill_id)
     if not skill:
         raise HTTPException(404, "技能不存在")
-    if skill.risk_level in ("high", "critical") and not body.force:
-        raise HTTPException(409, "高风险技能需要 force=true 才能装载")
+    gate_reasons = _install_gate_reasons(skill)
+    if gate_reasons and not body.force:
+        raise HTTPException(
+            409,
+            {
+                "code": "install_gate",
+                "force_required": True,
+                "reasons": gate_reasons,
+            },
+        )
     try:
         target_root = provider_paths(body.provider, body.scope, body.project_path)[0]
     except ValueError as exc:
@@ -267,7 +341,10 @@ def install_skill(skill_id: int, body: InstallRequest, session: Session = Depend
     session.add(installation)
     session.commit()
     session.refresh(installation)
-    return installation
+    result = installation.model_dump()
+    if gate_reasons:
+        result["force_override_reasons"] = gate_reasons
+    return result
 
 
 @router.delete("/{skill_id}/install/{installation_id}")
@@ -321,8 +398,25 @@ async def generate_skill(body: GenerateRequest, session: Session = Depends(get_s
     target.mkdir(parents=True, exist_ok=True)
     (target / "SKILL.md").write_text(draft["content"], encoding="utf-8")
     report = audit_directory(target)
+    fingerprint = compute_content_fingerprint(target)
+    report.update(
+        {
+            "content_hash": fingerprint["content_hash"],
+            "skill_md_hash": fingerprint["skill_md_hash"],
+            "file_hashes": fingerprint["file_hashes"],
+            "content_fingerprint": {
+                "skill_md": fingerprint["skill_md_hash"],
+                "files": fingerprint["file_hashes"],
+                "tree": fingerprint["tree_hash"],
+            },
+            "mode": "quick",
+            "llm_enabled": False,
+        }
+    )
     obj = Skill(name=name, description=draft.get("description", ""), local_path=str(target),
-                content_hash=hashlib.sha256((target / "SKILL.md").read_bytes()).hexdigest(),
+                content_hash=fingerprint["content_hash"],
+                skill_md_hash=fingerprint["skill_md_hash"],
+                file_hashes_json=json.dumps(fingerprint["file_hashes"], ensure_ascii=False),
                 risk_level=report["risk_level"], status="draft", audit_json=json.dumps(report, ensure_ascii=False))
     session.add(obj)
     session.commit()
