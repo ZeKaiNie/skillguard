@@ -20,7 +20,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="SkillGuard", version="0.1.2", lifespan=lifespan)
+app = FastAPI(title="SkillGuard", version="0.1.3", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
