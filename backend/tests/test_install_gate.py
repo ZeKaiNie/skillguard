@@ -159,6 +159,31 @@ def test_changed_disk_content_requires_reaudit(tmp_path: Path, monkeypatch):
     assert forced.json()["force_override_reasons"][0]["code"] == "content_changed"
 
 
+def test_parent_gate_uses_aggregate_fingerprint_when_child_changes(tmp_path: Path):
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "SKILL.md").write_text("# Parent\n", encoding="utf-8")
+    child = root / "skills" / "child"
+    child.mkdir(parents=True)
+    (child / "SKILL.md").write_text("# Child\n", encoding="utf-8")
+    fingerprint = compute_content_fingerprint(root)
+    skill = Skill(
+        name="tree-parent",
+        local_path=str(root),
+        import_group_id="group",
+        legacy_flattened=False,
+        content_hash=fingerprint["content_hash"],
+        tree_content_hash=fingerprint["content_hash"],
+        audit_json=json.dumps(_report(root)),
+    )
+
+    child.joinpath("SKILL.md").write_text("# Child changed\n", encoding="utf-8")
+
+    reasons = skills_router._install_gate_reasons(skill)
+
+    assert reasons[0]["code"] == "content_changed"
+
+
 def test_unaudited_and_deep_unavailable_skills_are_not_clean(tmp_path: Path, monkeypatch):
     unaudited = _create_skill(tmp_path / "unaudited", {})
     unavailable = _create_skill(tmp_path / "unavailable")

@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from ..core.config import ensure_library
 from .audit_service import audit_directory
-from .content_fingerprint import compute_content_fingerprint
+from .content_fingerprint import compute_skill_fingerprints
 
 
 def sha256_file(path: Path) -> str:
@@ -79,28 +79,66 @@ def import_github(url: str) -> list[dict]:
 
 def _copy_skills(root: Path, source_url: str) -> list[dict]:
     library = ensure_library()
+    identity = source_url or str(root.resolve())
+    group_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+    target_root = library / f"{_safe_name(root)}-{group_id[:8]}"
+    if target_root.exists():
+        shutil.rmtree(target_root)
+    shutil.copytree(root, target_root)
+
+    source_skill_dirs = find_skill_dirs(root)
+    copied_skill_dirs = [target_root / path.relative_to(root) for path in source_skill_dirs]
+    fingerprints = compute_skill_fingerprints(target_root)
     result = []
-    for skill_dir in find_skill_dirs(root):
-        target = library / _safe_name(skill_dir)
-        if target.exists():
-            shutil.rmtree(target)
-        shutil.copytree(skill_dir, target)
-        fingerprint = compute_content_fingerprint(target)
-        audit = audit_directory(target)
-        audit["content_hash"] = fingerprint["content_hash"]
-        audit["content_fingerprint"] = {
-            "skill_md": fingerprint["skill_md_hash"],
-            "files": fingerprint["file_hashes"],
-            "tree": fingerprint["tree_hash"],
+    for source_skill_dir, skill_dir in zip(source_skill_dirs, copied_skill_dirs):
+        relative_path = skill_dir.relative_to(target_root).as_posix()
+        descendants = {
+            candidate
+            for candidate in copied_skill_dirs
+            if candidate != skill_dir and skill_dir in candidate.parents
         }
+        fingerprint = fingerprints[relative_path]
+        tree_fingerprint = fingerprint["tree"]
+        node_fingerprint = fingerprint["node"]
+        parent_candidates = [
+            candidate
+            for candidate in copied_skill_dirs
+            if candidate != skill_dir and candidate in skill_dir.parents
+        ]
+        parent = max(parent_candidates, key=lambda path: len(path.parts), default=None)
+        audit = audit_directory(skill_dir, exclude_dirs=descendants)
+        audit["content_hash"] = tree_fingerprint["content_hash"]
+        audit["content_fingerprint"] = {
+            "skill_md": tree_fingerprint["skill_md_hash"],
+            "files": tree_fingerprint["file_hashes"],
+            "tree": tree_fingerprint["tree_hash"],
+        }
+        audit["node_content_fingerprint"] = {
+            "skill_md": node_fingerprint["skill_md_hash"],
+            "files": node_fingerprint["file_hashes"],
+            "tree": node_fingerprint["tree_hash"],
+        }
+        audit["tree_content_fingerprint"] = audit["content_fingerprint"]
         result.append(
             {
-                "name": target.name,
+                "name": source_skill_dir.name,
                 "description": "",
-                "local_path": str(target),
-                "content_hash": fingerprint["content_hash"],
-                "skill_md_hash": fingerprint["skill_md_hash"],
-                "file_hashes": fingerprint["file_hashes"],
+                "local_path": str(skill_dir),
+                "relative_path": relative_path,
+                "parent_relative_path": (
+                    parent.relative_to(target_root).as_posix() if parent else None
+                ),
+                "depth": len(parent_candidates),
+                "import_group_id": group_id,
+                "legacy_flattened": False,
+                "content_hash": tree_fingerprint["content_hash"],
+                "skill_md_hash": tree_fingerprint["skill_md_hash"],
+                "file_hashes": tree_fingerprint["file_hashes"],
+                "node_content_hash": node_fingerprint["content_hash"],
+                "node_skill_md_hash": node_fingerprint["skill_md_hash"],
+                "node_file_hashes": node_fingerprint["file_hashes"],
+                "tree_content_hash": tree_fingerprint["content_hash"],
+                "tree_file_hashes": tree_fingerprint["file_hashes"],
                 "source_url": source_url,
                 "audit": audit,
             }
