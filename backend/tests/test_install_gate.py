@@ -336,6 +336,44 @@ def test_deleting_tree_skill_removes_all_group_nodes(tmp_path: Path, monkeypatch
         ).all()
 
 
+def test_deleting_legacy_and_single_skills_removes_installed_copies(
+    tmp_path: Path, monkeypatch
+):
+    legacy = _create_skill(tmp_path / "legacy")
+    single = _create_skill(tmp_path / "single")
+    with Session(engine) as session:
+        saved = session.get(Skill, legacy.id)
+        saved.legacy_flattened = True
+        session.add(saved)
+        session.commit()
+    legacy_target = tmp_path / "legacy-agent"
+    single_target = tmp_path / "single-agent"
+
+    def provider_paths(provider, scope, project_path=None):
+        return [legacy_target if provider == "legacy" else single_target]
+
+    monkeypatch.setattr(skills_router, "provider_paths", provider_paths)
+    with TestClient(app) as client:
+        assert client.post(
+            f"/api/skills/{legacy.id}/install",
+            json={"provider": "legacy"},
+        ).status_code == 200
+        assert client.post(
+            f"/api/skills/{single.id}/install",
+            json={"provider": "single"},
+        ).status_code == 200
+        assert (legacy_target / legacy.name).exists()
+        assert (single_target / single.name).exists()
+        legacy_deleted = client.delete(f"/api/skills/{legacy.id}")
+        single_deleted = client.delete(f"/api/skills/{single.id}")
+
+    assert legacy_deleted.status_code == 200
+    assert single_deleted.status_code == 200
+    assert legacy_deleted.json()["deleted_skills"] == [{"id": legacy.id, "name": legacy.name}]
+    assert not (legacy_target / legacy.name).exists()
+    assert not (single_target / single.name).exists()
+
+
 def test_unaudited_and_deep_unavailable_skills_are_not_clean(tmp_path: Path, monkeypatch):
     unaudited = _create_skill(tmp_path / "unaudited", {})
     unavailable = _create_skill(tmp_path / "unavailable")

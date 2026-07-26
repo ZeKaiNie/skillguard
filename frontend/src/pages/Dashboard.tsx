@@ -77,7 +77,14 @@ export function Dashboard() {
   }, [skills]);
 
   const remove = async (skill: Skill) => {
-    if (!confirm(`确认删除「${skill.name}」？`)) return;
+    const groupSize = skill.import_group_id
+      ? skills.filter((item) => item.import_group_id === skill.import_group_id).length
+      : 1;
+    const prompt =
+      groupSize > 1
+        ? `确认删除「${skill.name}」？\n\n这会同时删除同批次的 ${groupSize} 个技能及其安装记录，不能只删除当前节点。`
+        : `确认删除「${skill.name}」？`;
+    if (!confirm(prompt)) return;
     await api.remove(skill.id);
     await reload();
   };

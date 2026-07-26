@@ -39,6 +39,11 @@ export interface Installation {
   scope: string;
   path: string;
 }
+export interface DeletedSkillsResponse {
+  ok: boolean;
+  deleted_skill_ids: number[];
+  deleted_skills: Array<{ id: number; name: string }>;
+}
 export interface Finding {
   severity?: string;
   category?: string;
@@ -275,7 +280,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
-  remove: (id: number) => request<{ ok: boolean }>(`/api/skills/${id}`, { method: "DELETE" }),
+  remove: (id: number) => request<DeletedSkillsResponse>(`/api/skills/${id}`, { method: "DELETE" }),
   providers: () => request<Provider[]>("/api/providers"),
   install: (id: number, body: object) =>
     request<Installation>(`/api/skills/${id}/install`, {

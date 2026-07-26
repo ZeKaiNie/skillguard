@@ -833,6 +833,10 @@ def delete_skill(skill_id: int, session: Session = Depends(get_session)):
         select(FindingBaseline).where(FindingBaseline.skill_id.in_(tree_ids))
     ).all()
     for installation in installations:
+        if not installation.group_id:
+            path = Path(installation.path)
+            if path.exists():
+                shutil.rmtree(path)
         session.delete(installation)
     for group_id in group_ids:
         group = session.get(InstallationGroup, group_id)
@@ -856,7 +860,12 @@ def delete_skill(skill_id: int, session: Session = Depends(get_session)):
     for item in tree_skills:
         session.delete(item)
     session.commit()
-    return {"ok": True}
+    deleted_skills = [{"id": item.id, "name": item.name} for item in tree_skills]
+    return {
+        "ok": True,
+        "deleted_skill_ids": [item["id"] for item in deleted_skills],
+        "deleted_skills": deleted_skills,
+    }
 
 
 @router.post("/generate")
