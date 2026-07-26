@@ -46,6 +46,35 @@ export function Dashboard() {
     }),
     [skills],
   );
+  const orderedSkills = useMemo(() => {
+    const grouped = new Map<string, Skill[]>();
+    skills.forEach((skill) => {
+      const key = skill.import_group_id || `legacy-${skill.id}`;
+      grouped.set(key, [...(grouped.get(key) || []), skill]);
+    });
+    const ordered: Array<{ skill: Skill; depth: number; groupSize: number }> = [];
+    for (const group of grouped.values()) {
+      const byParent = new Map<number | null, Skill[]>();
+      group.forEach((skill) => {
+        const children = byParent.get(skill.parent_skill_id ?? null) || [];
+        children.push(skill);
+        byParent.set(skill.parent_skill_id ?? null, children);
+      });
+      const walk = (skill: Skill, depth: number) => {
+        ordered.push({ skill, depth, groupSize: group.length });
+        (byParent.get(skill.id) || [])
+          .sort((left, right) =>
+            (left.relative_path || "").localeCompare(right.relative_path || ""),
+          )
+          .forEach((child) => walk(child, depth + 1));
+      };
+      (byParent.get(null) || group)
+        .filter((skill, index, roots) => roots.findIndex((item) => item.id === skill.id) === index)
+        .sort((left, right) => (left.relative_path || "").localeCompare(right.relative_path || ""))
+        .forEach((skill) => walk(skill, 0));
+    }
+    return ordered;
+  }, [skills]);
 
   const remove = async (skill: Skill) => {
     if (!confirm(`确认删除「${skill.name}」？`)) return;
@@ -131,10 +160,12 @@ export function Dashboard() {
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
-              {skills.map((skill) => (
+              {orderedSkills.map(({ skill, depth, groupSize }) => (
                 <SkillRow
                   key={skill.id}
                   skill={skill}
+                  depth={depth}
+                  groupSize={groupSize}
                   busy={busy}
                   audit={audit}
                   remove={remove}
@@ -160,12 +191,16 @@ export function Dashboard() {
 
 function SkillRow({
   skill,
+  depth,
+  groupSize,
   busy,
   audit,
   remove,
   publish,
 }: {
   skill: Skill;
+  depth: number;
+  groupSize: number;
   busy: boolean;
   audit: (skill: Skill, useLlm?: boolean) => void;
   remove: (skill: Skill) => void;
@@ -174,9 +209,23 @@ function SkillRow({
   return (
     <tr className="hover:bg-white/[.025]">
       <td className="px-5 py-4">
-        <Link to={`/skills/${skill.id}`} className="font-medium text-white hover:text-cyan">
+        <Link
+          to={`/skills/${skill.id}`}
+          className="font-medium text-white hover:text-cyan"
+          style={{ paddingLeft: `${depth * 20}px` }}
+        >
           {skill.name}
         </Link>
+        {skill.legacy_flattened && (
+          <span className="ml-2 rounded bg-slate-800 px-2 py-1 text-[10px] text-slate-400">
+            旧版平铺记录
+          </span>
+        )}
+        {groupSize > 1 && depth === 0 && (
+          <span className="ml-2 rounded bg-cyan/10 px-2 py-1 text-[10px] text-cyan-200">
+            导入批次 · {groupSize} 个节点
+          </span>
+        )}
         <div className="mt-1 max-w-xs truncate text-xs text-slate-500">
           {skill.description || "暂无描述"}
         </div>

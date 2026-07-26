@@ -3,6 +3,11 @@ export type Decision = "allow" | "review" | "deny";
 
 export interface Skill {
   id: number;
+  parent_skill_id?: number | null;
+  import_group_id?: string;
+  relative_path?: string;
+  depth?: number;
+  legacy_flattened?: boolean;
   name: string;
   description: string;
   source_url: string;
@@ -18,10 +23,18 @@ export interface Skill {
   audit_json?: string;
   audit?: AuditReport;
   installations?: Installation[];
+  installation_preview?: {
+    tree_size: number;
+    is_tree_root?: boolean;
+    shared_parent_files: string[];
+    gate_reasons?: Array<{ code: string; message: string; skill_name?: string }>;
+  };
 }
 export interface Installation {
   id: number;
   skill_id: number;
+  group_id?: number | null;
+  inherited?: boolean;
   provider: string;
   scope: string;
   path: string;

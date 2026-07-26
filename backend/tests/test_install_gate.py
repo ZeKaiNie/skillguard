@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from app.core.db import engine
 from app.main import app
-from app.models.db import Installation, Skill
+from app.models.db import Installation, InstallationGroup, Skill
 from app.routers import skills as skills_router
 from app.services.content_fingerprint import compute_content_fingerprint
 from fastapi.testclient import TestClient
@@ -62,7 +62,9 @@ def clean_install_gate_records():
         ).all()
         if skill_ids:
             session.exec(delete(Installation).where(Installation.skill_id.in_(skill_ids)))
+            session.exec(delete(InstallationGroup).where(InstallationGroup.root_skill_id.in_(skill_ids)))
         session.exec(delete(Skill).where(Skill.name.like("install-gate-%")))
+        session.exec(delete(Skill).where(Skill.name.like("tree-install-%")))
         session.commit()
 
 
@@ -83,6 +85,7 @@ def test_allow_skill_installs_without_force(tmp_path: Path, monkeypatch):
 
     assert response.status_code == 200
     assert "force_override_reasons" not in response.json()
+    assert response.json()["group_id"] is None
     assert (target / skill.name / "SKILL.md").exists()
 
 
@@ -182,6 +185,155 @@ def test_parent_gate_uses_aggregate_fingerprint_when_child_changes(tmp_path: Pat
     reasons = skills_router._install_gate_reasons(skill)
 
     assert reasons[0]["code"] == "content_changed"
+
+
+def _create_install_tree(tmp_path: Path) -> tuple[Skill, list[Skill]]:
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "SKILL.md").write_text("# Parent\n", encoding="utf-8")
+    children = []
+    for index in range(3):
+        child_root = root / "skills" / f"child-{index}"
+        child_root.mkdir(parents=True)
+        (child_root / "SKILL.md").write_text(f"# Child {index}\n", encoding="utf-8")
+        children.append(
+            Skill(
+                name=f"tree-install-child-{index}",
+                local_path=str(child_root),
+                import_group_id="tree-install-group",
+                relative_path=f"skills/child-{index}",
+                parent_skill_id=None,
+                audit_json=json.dumps(_report(child_root)),
+                content_hash=_report(child_root)["content_hash"],
+                tree_content_hash=_report(child_root)["content_hash"],
+            )
+        )
+    parent_report = _report(root)
+    parent = Skill(
+        name="tree-install-parent",
+        local_path=str(root),
+        import_group_id="tree-install-group",
+        relative_path=".",
+        audit_json=json.dumps(parent_report),
+        content_hash=parent_report["content_hash"],
+        tree_content_hash=parent_report["content_hash"],
+    )
+    with Session(engine) as session:
+        session.add(parent)
+        session.flush()
+        for child in children:
+            child.parent_skill_id = parent.id
+            session.add(child)
+        session.commit()
+        session.refresh(parent)
+        for child in children:
+            session.refresh(child)
+    return parent, children
+
+
+def test_parent_install_lists_all_child_gate_reasons_and_force_installs_tree(
+    tmp_path: Path, monkeypatch
+):
+    parent, children = _create_install_tree(tmp_path)
+    unaudited = children[0]
+    changed = children[1]
+    denied = children[2]
+    expected_names = {parent.name, unaudited.name, changed.name, denied.name}
+    unaudited.audit_json = "{}"
+    with Session(engine) as session:
+        session.add(unaudited)
+        session.commit()
+    changed_report = json.loads(changed.audit_json)
+    Path(changed.local_path, "SKILL.md").write_text("# Changed\n", encoding="utf-8")
+    changed.audit_json = json.dumps(changed_report)
+    with Session(engine) as session:
+        session.add(changed)
+        session.commit()
+    denied_report = json.loads(denied.audit_json)
+    denied_report["decision"] = "deny"
+    denied.audit_json = json.dumps(denied_report)
+    with Session(engine) as session:
+        session.add(denied)
+        session.commit()
+    target = tmp_path / "agent-skills"
+    _patch_provider(monkeypatch, target)
+
+    with TestClient(app) as client:
+        preview = client.get(f"/api/skills/{parent.id}").json()["installation_preview"]
+        blocked = client.post(
+            f"/api/skills/{parent.id}/install",
+            json={"provider": "claude-code"},
+        )
+        forced = client.post(
+            f"/api/skills/{parent.id}/install",
+            json={"provider": "claude-code", "force": True},
+        )
+
+    assert preview["tree_size"] == 4
+    assert {reason["skill_name"] for reason in preview["gate_reasons"]} == expected_names
+    assert blocked.status_code == 409
+    blocked_reasons = blocked.json()["detail"]["reasons"]
+    assert {reason["skill_name"] for reason in blocked_reasons} == expected_names
+    assert {reason["code"] for reason in blocked_reasons} == {
+        "not_audited",
+        "content_changed",
+        "deny",
+    }
+    assert forced.status_code == 200
+    assert len(forced.json()["force_override_reasons"]) == 4
+    assert len(forced.json()["installed_skill_ids"]) == 4
+    assert (target / parent.name / "skills" / "child-0" / "SKILL.md").exists()
+
+
+def test_uninstall_parent_tree_removes_batch_and_all_records(tmp_path: Path, monkeypatch):
+    parent, children = _create_install_tree(tmp_path)
+    target = tmp_path / "agent-skills"
+    _patch_provider(monkeypatch, target)
+
+    with TestClient(app) as client:
+        installed = client.post(
+            f"/api/skills/{parent.id}/install",
+            json={"provider": "claude-code"},
+        )
+        assert installed.status_code == 200
+        child_install = client.get(f"/api/skills/{children[0].id}").json()["installations"][0]
+        rejected = client.delete(
+            f"/api/skills/{children[0].id}/install/{child_install['id']}"
+        )
+        removed = client.delete(
+            f"/api/skills/{parent.id}/install/{installed.json()['id']}"
+        )
+
+    assert rejected.status_code == 409
+    assert removed.status_code == 200
+    assert not (target / parent.name).exists()
+    with Session(engine) as session:
+        assert not session.exec(
+            select(Installation).where(Installation.group_id == installed.json()["group_id"])
+        ).all()
+        assert session.get(InstallationGroup, installed.json()["group_id"]) is None
+
+
+def test_deleting_tree_skill_removes_all_group_nodes(tmp_path: Path, monkeypatch):
+    parent, children = _create_install_tree(tmp_path)
+    target = tmp_path / "agent-skills"
+    _patch_provider(monkeypatch, target)
+
+    with TestClient(app) as client:
+        installed = client.post(
+            f"/api/skills/{parent.id}/install",
+            json={"provider": "claude-code"},
+        )
+        assert installed.status_code == 200
+        deleted = client.delete(f"/api/skills/{parent.id}")
+        assert deleted.status_code == 200
+        assert client.get(f"/api/skills/{children[0].id}").status_code == 404
+
+    assert not (target / parent.name).exists()
+    with Session(engine) as session:
+        assert not session.exec(
+            select(Skill).where(Skill.import_group_id == "tree-install-group")
+        ).all()
 
 
 def test_unaudited_and_deep_unavailable_skills_are_not_clean(tmp_path: Path, monkeypatch):
