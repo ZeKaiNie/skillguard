@@ -153,7 +153,7 @@ export function Agents() {
                     <div className="flex shrink-0 items-center gap-2">
                       {nestedCount > 0 ? (
                         <span className="text-xs text-amber-300/70">
-                          将生成 {nestedCount + 1} 条独立记录
+                          将产生 {nestedCount + 1} 个审计对象
                         </span>
                       ) : null}
                       <button

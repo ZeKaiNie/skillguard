@@ -56,6 +56,19 @@ def init_db() -> None:
                 "UPDATE skill SET legacy_flattened = 1 WHERE COALESCE(legacy_flattened, 0) = 0"
             )
         connection.commit()
+        installation_columns = {
+            row[1]
+            for row in connection.exec_driver_sql("PRAGMA table_info(installation)").fetchall()
+        }
+        for name, definition in (
+            ("group_id", "INTEGER"),
+            ("inherited", "BOOLEAN DEFAULT 0"),
+        ):
+            if name not in installation_columns:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE installation ADD COLUMN {name} {definition}"
+                )
+        connection.commit()
 
 
 def get_session():

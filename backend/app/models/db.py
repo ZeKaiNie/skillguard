@@ -40,9 +40,20 @@ class Skill(SQLModel, table=True):
 class Installation(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     skill_id: int = Field(index=True)
+    group_id: Optional[int] = Field(default=None, index=True)
+    inherited: bool = False
     provider: str
     scope: str
     path: str
+    installed_at: datetime = Field(default_factory=now_utc)
+
+
+class InstallationGroup(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    root_skill_id: int = Field(index=True)
+    provider: str
+    scope: str
+    target_root: str
     installed_at: datetime = Field(default_factory=now_utc)
 
 

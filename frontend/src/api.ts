@@ -3,6 +3,11 @@ export type Decision = "allow" | "review" | "deny";
 
 export interface Skill {
   id: number;
+  parent_skill_id?: number | null;
+  import_group_id?: string;
+  relative_path?: string;
+  depth?: number;
+  legacy_flattened?: boolean;
   name: string;
   description: string;
   source_url: string;
@@ -18,13 +23,26 @@ export interface Skill {
   audit_json?: string;
   audit?: AuditReport;
   installations?: Installation[];
+  installation_preview?: {
+    tree_size: number;
+    is_tree_root?: boolean;
+    shared_parent_files: string[];
+    gate_reasons?: Array<{ code: string; message: string; skill_name?: string }>;
+  };
 }
 export interface Installation {
   id: number;
   skill_id: number;
+  group_id?: number | null;
+  inherited?: boolean;
   provider: string;
   scope: string;
   path: string;
+}
+export interface DeletedSkillsResponse {
+  ok: boolean;
+  deleted_skill_ids: number[];
+  deleted_skills: Array<{ id: number; name: string }>;
 }
 export interface Finding {
   severity?: string;
@@ -262,7 +280,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path }),
     }),
-  remove: (id: number) => request<{ ok: boolean }>(`/api/skills/${id}`, { method: "DELETE" }),
+  remove: (id: number) => request<DeletedSkillsResponse>(`/api/skills/${id}`, { method: "DELETE" }),
   providers: () => request<Provider[]>("/api/providers"),
   install: (id: number, body: object) =>
     request<Installation>(`/api/skills/${id}/install`, {

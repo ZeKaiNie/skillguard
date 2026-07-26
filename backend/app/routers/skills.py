@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.config import ensure_library, load_settings
 from ..core.db import get_session
-from ..models.db import FindingBaseline, Installation, Skill
+from ..models.db import FindingBaseline, Installation, InstallationGroup, Skill
 from ..services.audit_service import audit_directory
 from ..services.baseline_service import (
     annotate_findings,
@@ -166,6 +166,78 @@ def _install_gate_reasons(skill: Skill) -> list[dict[str, str]]:
             }
         )
     return reasons
+
+
+def _skill_installation_tree(skill: Skill, session: Session) -> list[Skill]:
+    """返回以 skill 为根的导入树；legacy 记录保持单节点语义。"""
+    if skill.legacy_flattened or not skill.import_group_id:
+        return [skill]
+    by_parent: dict[int | None, list[Skill]] = {}
+    group_skills = session.exec(
+        select(Skill).where(Skill.import_group_id == skill.import_group_id)
+    ).all()
+    for item in group_skills:
+        by_parent.setdefault(item.parent_skill_id, []).append(item)
+    result: list[Skill] = []
+    pending = [skill]
+    while pending:
+        current = pending.pop(0)
+        result.append(current)
+        pending[0:0] = sorted(
+            by_parent.get(current.id, []),
+            key=lambda item: (item.depth, item.relative_path, item.id or 0),
+        )
+    return result
+
+
+def _tree_install_gate_reasons(
+    skill: Skill, session: Session
+) -> tuple[list[Skill], list[dict[str, str]]]:
+    nodes = _skill_installation_tree(skill, session)
+    if skill.legacy_flattened or not skill.import_group_id:
+        return nodes, _install_gate_reasons(skill)
+    reasons: list[dict[str, str]] = []
+    for node in nodes:
+        for reason in _install_gate_reasons(node):
+            reasons.append(
+                {
+                    **reason,
+                    "skill_id": str(node.id),
+                    "skill_name": node.name,
+                    "message": f"{node.name}：{reason['message']}",
+                }
+            )
+    return nodes, reasons
+
+
+def _installation_preview(skill: Skill, session: Session) -> dict:
+    if skill.legacy_flattened or not skill.import_group_id:
+        return {
+            "tree_size": 1,
+            "shared_parent_files": [],
+            "gate_reasons": _install_gate_reasons(skill),
+        }
+    nodes = session.exec(
+        select(Skill).where(Skill.import_group_id == skill.import_group_id)
+    ).all()
+    root = next((item for item in nodes if item.parent_skill_id is None), skill)
+    shared_parent_files: list[str] = []
+    if skill.id != root.id:
+        current = Path(skill.local_path).parent
+        root_path = Path(root.local_path)
+        while current == root_path or root_path in current.parents:
+            shared_parent_files.extend(
+                str(path.relative_to(root_path))
+                for path in current.iterdir()
+                if path.is_file() and path.name != "SKILL.md"
+            )
+            current = current.parent
+    return {
+        "tree_size": len(nodes),
+        "is_tree_root": skill.id == root.id,
+        "shared_parent_files": sorted(set(shared_parent_files)),
+        "gate_reasons": _tree_install_gate_reasons(skill, session)[1],
+    }
 
 
 def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
@@ -338,6 +410,7 @@ def get_skill(skill_id: int, session: Session = Depends(get_session)):
     return {
         **skill.model_dump(),
         "installations": [item.model_dump() for item in installations],
+        "installation_preview": _installation_preview(skill, session),
         "audit": report,
     }
 
@@ -636,7 +709,7 @@ def install_skill(skill_id: int, body: InstallRequest, session: Session = Depend
     skill = session.get(Skill, skill_id)
     if not skill:
         raise HTTPException(404, "技能不存在")
-    gate_reasons = _install_gate_reasons(skill)
+    nodes, gate_reasons = _tree_install_gate_reasons(skill, session)
     if gate_reasons and not body.force:
         raise HTTPException(
             409,
@@ -655,11 +728,45 @@ def install_skill(skill_id: int, body: InstallRequest, session: Session = Depend
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(skill.local_path, target)
-    installation = Installation(skill_id=skill.id, provider=body.provider, scope=body.scope, path=str(target))
-    session.add(installation)
+    group = None
+    if len(nodes) > 1 or (not skill.legacy_flattened and skill.import_group_id):
+        group = InstallationGroup(
+            root_skill_id=skill.id,
+            provider=body.provider,
+            scope=body.scope,
+            target_root=str(target),
+        )
+        session.add(group)
+        session.flush()
+    installations = []
+    selected_relative = Path(skill.relative_path or ".")
+    for node in nodes:
+        node_relative = Path(node.relative_path or ".")
+        relative = (
+            node_relative.relative_to(selected_relative)
+            if selected_relative != Path(".")
+            else node_relative
+        )
+        relative_text = relative.as_posix()
+        node_target = target / relative_text if relative_text != "." else target
+        installations.append(
+            Installation(
+                skill_id=node.id,
+                group_id=group.id if group else None,
+                inherited=bool(group and node.id != skill.id),
+                provider=body.provider,
+                scope=body.scope,
+                path=str(node_target),
+            )
+        )
+    session.add_all(installations)
     session.commit()
-    session.refresh(installation)
+    for installation in installations:
+        session.refresh(installation)
+    installation = next(item for item in installations if item.skill_id == skill.id)
     result = installation.model_dump()
+    result["group_installation"] = bool(group)
+    result["installed_skill_ids"] = [node.id for node in nodes]
     if gate_reasons:
         result["force_override_reasons"] = gate_reasons
     return result
@@ -670,6 +777,29 @@ def uninstall_skill(skill_id: int, installation_id: int, session: Session = Depe
     installation = session.get(Installation, installation_id)
     if not installation or installation.skill_id != skill_id:
         raise HTTPException(404, "装载记录不存在")
+    if installation.group_id:
+        group = session.get(InstallationGroup, installation.group_id)
+        if not group:
+            raise HTTPException(409, "装载批次记录缺失，无法安全卸载")
+        if installation.inherited:
+            raise HTTPException(
+                409,
+                {
+                    "code": "tree_installation",
+                    "message": "该子技能属于父技能安装批次，第一版不支持单独摘除，请卸载整棵技能树",
+                },
+            )
+        path = Path(group.target_root)
+        if path.exists():
+            shutil.rmtree(path)
+        group_installations = session.exec(
+            select(Installation).where(Installation.group_id == group.id)
+        ).all()
+        for item in group_installations:
+            session.delete(item)
+        session.delete(group)
+        session.commit()
+        return {"ok": True, "removed_skill_ids": [item.skill_id for item in group_installations]}
     path = Path(installation.path)
     if path.exists():
         shutil.rmtree(path)
@@ -683,25 +813,59 @@ def delete_skill(skill_id: int, session: Session = Depends(get_session)):
     skill = session.get(Skill, skill_id)
     if not skill:
         raise HTTPException(404, "技能不存在")
+    tree_skills = (
+        session.exec(select(Skill).where(Skill.import_group_id == skill.import_group_id)).all()
+        if skill.import_group_id and not skill.legacy_flattened
+        else [skill]
+    )
+    tree_ids = [item.id for item in tree_skills]
+    group_ids = {
+        item.group_id
+        for item in session.exec(
+            select(Installation).where(Installation.skill_id.in_(tree_ids))
+        ).all()
+        if item.group_id
+    }
     installations = session.exec(
-        select(Installation).where(Installation.skill_id == skill_id)
+        select(Installation).where(Installation.skill_id.in_(tree_ids))
     ).all()
     baselines = session.exec(
-        select(FindingBaseline).where(FindingBaseline.skill_id == skill_id)
+        select(FindingBaseline).where(FindingBaseline.skill_id.in_(tree_ids))
     ).all()
     for installation in installations:
-        path = Path(installation.path)
-        if path.exists():
-            shutil.rmtree(path)
+        if not installation.group_id:
+            path = Path(installation.path)
+            if path.exists():
+                shutil.rmtree(path)
         session.delete(installation)
+    for group_id in group_ids:
+        group = session.get(InstallationGroup, group_id)
+        if group:
+            path = Path(group.target_root)
+            if path.exists():
+                shutil.rmtree(path)
+            session.delete(group)
     for baseline in baselines:
         session.delete(baseline)
-    local_path = Path(skill.local_path)
-    if local_path.exists():
-        shutil.rmtree(local_path)
-    session.delete(skill)
+    local_paths = {
+        Path(item.local_path)
+        for item in tree_skills
+        if item.parent_skill_id is None
+    }
+    if not local_paths:
+        local_paths = {Path(skill.local_path)}
+    for local_path in local_paths:
+        if local_path.exists():
+            shutil.rmtree(local_path)
+    for item in tree_skills:
+        session.delete(item)
     session.commit()
-    return {"ok": True}
+    deleted_skills = [{"id": item.id, "name": item.name} for item in tree_skills]
+    return {
+        "ok": True,
+        "deleted_skill_ids": [item["id"] for item in deleted_skills],
+        "deleted_skills": deleted_skills,
+    }
 
 
 @router.post("/generate")

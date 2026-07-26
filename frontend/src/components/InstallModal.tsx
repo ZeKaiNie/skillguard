@@ -40,7 +40,9 @@ export function InstallModal({ skill, close }: { skill: Skill; close: () => void
   const [force, setForce] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
-  const gateReasons = installGateReasons(skill);
+  const preview = skill.installation_preview;
+  const gateReasons =
+    preview?.gate_reasons?.map((reason) => reason.message) || installGateReasons(skill);
 
   const submit = async () => {
     if (gateReasons.length > 0 && !force) {
@@ -94,6 +96,22 @@ export function InstallModal({ skill, close }: { skill: Skill; close: () => void
             value={projectPath}
             onChange={(event) => setProjectPath(event.target.value)}
           />
+        )}
+        {preview && preview.tree_size > 1 && (
+          <div className="rounded-lg border border-cyan/20 bg-cyan/5 p-3 text-xs text-cyan-100">
+            <div className="font-semibold">
+              {preview.is_tree_root
+                ? `将整树装载，共 ${preview.tree_size} 个技能节点`
+                : "这是嵌套技能节点，将按当前节点单独装载"}
+            </div>
+            {preview.shared_parent_files.length > 0 && (
+              <p className="mt-2 text-amber-200">
+                当前节点可能依赖父目录共享文件：
+                {preview.shared_parent_files.join("、")}
+                。单独装载后这些文件不会自动带入，请确认依赖关系。
+              </p>
+            )}
+          </div>
         )}
         {gateReasons.length > 0 && (
           <div className="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-200">
