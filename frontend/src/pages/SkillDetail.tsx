@@ -181,14 +181,16 @@ export function SkillDetail() {
       )}
       {message && <div className="mb-4 text-sm text-rose-300">{message}</div>}
       <div className="mb-5 grid gap-4 md:grid-cols-3">
-        <ScoreCard report={report} />
-        <div className="panel p-5">
+        <div className="panel border-cyan/30 p-5 md:col-span-2">
           <div className="text-xs text-slate-500">最终决策</div>
           <div className="mt-3 text-2xl font-bold">
             <Decision value={report.decision} />
           </div>
-          <p className="mt-2 text-xs text-slate-500">基于静态规则与可选 LLM 研判</p>
+          <p className="mt-2 text-xs text-slate-400">
+            基于静态规则、可选 LLM 研判和风险等级；安装门禁以决策与门禁条件为准。
+          </p>
         </div>
+        <ScoreCard report={report} />
         <div className="panel p-5">
           <div className="text-xs text-slate-500">扫描覆盖</div>
           <div className="mt-3 text-sm text-slate-300">静态解析 · Unicode · 代码块</div>
@@ -295,7 +297,7 @@ function ScoreCard({ report }: { report: AuditReport }) {
   const score = Math.round((report.risk_score || 0) * 100);
   return (
     <div className="panel p-5">
-      <div className="text-xs text-slate-500">综合风险评分</div>
+      <div className="text-xs text-slate-500">风险评分（参考）</div>
       <div className="mt-2 text-3xl font-bold text-white">
         {score}
         <small className="text-base text-slate-500"> / 100</small>
@@ -303,6 +305,7 @@ function ScoreCard({ report }: { report: AuditReport }) {
       <div className="mt-3 h-2 rounded bg-slate-800">
         <div className="h-2 rounded bg-cyan" style={{ width: `${score}%` }} />
       </div>
+      <p className="mt-3 text-xs text-slate-500">不单独决定是否装载。</p>
     </div>
   );
 }

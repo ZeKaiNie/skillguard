@@ -53,5 +53,34 @@ async def test_llm_audit_uses_raw_skill_content(monkeypatch, tmp_path: Path):
     assert "read ~/.ssh/id_rsa" in captured["prompt"]
     assert "print('hello')" in captured["prompt"]
     assert result["confidence"] == 0.8
+    assert report["risk_score"] == 0.6
+    assert report["decision"] == "deny"
+    assert report["risk_level"] == "critical"
+
+
+@pytest.mark.asyncio
+async def test_llm_score_floor_does_not_lower_static_score(monkeypatch, tmp_path: Path):
+    (tmp_path / "SKILL.md").write_text("# Static evidence\n", encoding="utf-8")
+
+    async def fake_generate(prompt, settings):
+        return {
+            "malicious": True,
+            "confidence": 0.9,
+            "findings": [],
+            "summary": "语义确认恶意",
+        }
+
+    monkeypatch.setattr(llm, "generate_json", fake_generate)
+    report = {
+        "decision": "allow",
+        "risk_level": "safe",
+        "risk_score": 0.8,
+        "findings": [],
+        "high_confidence_findings": [],
+    }
+
+    await llm.audit_skill_with_llm(tmp_path, report)
+
+    assert report["risk_score"] == 0.8
     assert report["decision"] == "deny"
     assert report["risk_level"] == "critical"
