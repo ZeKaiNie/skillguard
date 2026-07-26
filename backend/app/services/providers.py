@@ -1,4 +1,5 @@
 """各 Agent 的安装目标、技能目录适配表和外部技能发现。"""
+import hashlib
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -163,11 +164,72 @@ def _iter_skill_files(root: Path) -> tuple[list[Path], list[str]]:
     return found, errors
 
 
+def _discovery_node_id(path: Path) -> str:
+    """根据物理路径生成跨 provider 稳定的发现节点身份。"""
+    try:
+        identity = str(path.resolve(strict=False))
+    except OSError:
+        identity = str(path.absolute())
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
+def _discovery_root_id(path: Path, source_type: str) -> str:
+    """标识一个 discovery root，父子关系只在同一 root 内推断。"""
+    try:
+        identity = str(path.resolve(strict=False))
+    except OSError:
+        identity = str(path.absolute())
+    return hashlib.sha256(f"{source_type}\0{identity}".encode()).hexdigest()[:24]
+
+
+def _build_discovery_nodes(
+    skill_files: list[Path],
+    *,
+    scope: str,
+    source_type: str,
+    source_root: Path,
+) -> list[dict[str, Any]]:
+    """把同一 discovery root 下的 SKILL.md 构建为带父子关系的节点。"""
+    root_id = _discovery_root_id(source_root, source_type)
+    skill_dirs = sorted({path.parent for path in skill_files}, key=lambda path: str(path))
+    nodes: list[dict[str, Any]] = []
+    for skill_dir in skill_dirs:
+        try:
+            relative_path = skill_dir.relative_to(source_root).as_posix()
+        except ValueError:
+            # 防御异常路径，仍保留节点但不猜测层级。
+            relative_path = skill_dir.name
+        ancestors = [
+            candidate
+            for candidate in skill_dirs
+            if candidate != skill_dir and candidate in skill_dir.parents
+        ]
+        parent_dir = max(ancestors, key=lambda path: len(path.parts), default=None)
+        depth = len(ancestors)
+        nodes.append(
+            {
+                "node_id": _discovery_node_id(skill_dir),
+                "name": skill_dir.name,
+                "path": str(skill_dir),
+                "skill_file": str(skill_dir / "SKILL.md"),
+                "scope": scope,
+                "source_type": source_type,
+                "source_root": str(source_root),
+                "discovery_root_id": root_id,
+                "relative_path": relative_path,
+                "depth": depth,
+                "parent_node_id": _discovery_node_id(parent_dir) if parent_dir else None,
+            }
+        )
+    return nodes
+
+
 def discover_providers() -> list[dict[str, Any]]:
     result = []
     for name in PROVIDERS:
         detected = []
         discovered = []
+        discovery_nodes: dict[str, dict[str, Any]] = {}
         scan_errors = []
         for scope in ("user", "project"):
             for spec in _discovery_roots(name, scope):
@@ -193,17 +255,14 @@ def discover_providers() -> list[dict[str, Any]]:
                     except OSError as exc:
                         files, errors = [], [f"{path}: {exc}"]
                     scan_errors.extend(errors)
-                    for skill_file in files:
-                        discovered.append(
-                            {
-                                "name": skill_file.parent.name,
-                                "path": str(skill_file.parent),
-                                "skill_file": str(skill_file),
-                                "scope": scope,
-                                "source_type": spec.source_type,
-                                "source_root": str(path),
-                            }
-                        )
+                    for node in _build_discovery_nodes(
+                        files,
+                        scope=scope,
+                        source_type=spec.source_type,
+                        source_root=path,
+                    ):
+                        discovery_nodes.setdefault(node["node_id"], node)
+        discovered = sorted(discovery_nodes.values(), key=lambda item: item["path"])
         install_targets = []
         for scope in ("user", "project"):
             for index, path in enumerate(provider_paths(name, scope)):
@@ -223,6 +282,7 @@ def discover_providers() -> list[dict[str, Any]]:
                 "discovered_skills": sorted(
                     unique_discovered.values(), key=lambda item: item["path"]
                 ),
+                "discovery_nodes": discovered,
                 "install_targets": install_targets,
                 "scan_errors": scan_errors,
             }
