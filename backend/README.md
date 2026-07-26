@@ -25,7 +25,7 @@ uv run uvicorn app.main:app --app-dir backend --reload
 LLM 默认配置是 DeepSeek：
 
 ```text
-base_url: https://api.deepseek.com/v1
+base_url: https://api.deepseek.com
 model: deepseek-v4-pro
 api_key: 空（需要用户自行配置）
 ```

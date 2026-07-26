@@ -186,6 +186,15 @@ def _strictest_risk(*levels: str) -> str:
     return max(levels, key=lambda item: rank.get(item, -1))
 
 
+def _risk_score_floor(decision: str, risk_level: str) -> float:
+    """将最终 LLM 风险结论映射为与 deep 阈值一致的最低分。"""
+    if decision == "deny" or risk_level == "critical":
+        return 0.6
+    if decision == "review" or risk_level in {"medium", "high"}:
+        return 0.25
+    return 0.0
+
+
 async def audit_skill_with_llm(root: Path, static_report: dict[str, Any]) -> dict[str, Any]:
     """使用原始技能内容进行 LLM 审计，并对边界样本独立复核。"""
     settings = load_settings()
@@ -242,6 +251,10 @@ async def audit_skill_with_llm(root: Path, static_report: dict[str, Any]) -> dic
         else "safe"
     )
     static_report["risk_level"] = _strictest_risk(static_report.get("risk_level", "safe"), llm_level)
+    static_report["risk_score"] = max(
+        float(static_report.get("risk_score", 0.0)),
+        _risk_score_floor(static_report["decision"], static_report["risk_level"]),
+    )
     static_report["llm"] = result
     static_report["findings"].extend(result["findings"])
     return result

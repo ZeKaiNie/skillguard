@@ -77,7 +77,7 @@ npm --prefix frontend run dev
 ```
 
 LLM 设置保存在 `~/.skillguard/config.json`，默认模型为
-`https://api.deepseek.com/v1` 的 `deepseek-v4-pro`，API key 默认为空。保存配置时文件权限
+`https://api.deepseek.com` 的 `deepseek-v4-pro`，API key 默认为空。保存配置时文件权限
 限制为 `0600`；不要把 key 写入仓库或日志。
 
 数据库、技能库和配置目录：

@@ -109,7 +109,7 @@ export function SettingsPage({
               className="field"
               value={form.base_url}
               onChange={(event) => setForm({ ...form, base_url: event.target.value })}
-              placeholder="https://api.deepseek.com/v1"
+              placeholder="https://api.deepseek.com"
             />
           </label>
           <label className="block">
@@ -155,7 +155,7 @@ export function SettingsPage({
             <div className="mb-3 text-xs font-medium text-slate-400">常见预设</div>
             <div className="flex flex-wrap gap-2 text-xs">
               {[
-                "DeepSeek · https://api.deepseek.com/v1",
+                "DeepSeek · https://api.deepseek.com",
                 "Ollama · http://localhost:11434/v1",
                 "vLLM · http://localhost:8000/v1",
               ].map((preset) => (

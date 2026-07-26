@@ -3,6 +3,13 @@ import json
 from app.core import config
 
 
+def test_default_llm_settings_use_deepseek_base_url():
+    settings = config.LLMSettings()
+
+    assert settings.base_url == "https://api.deepseek.com"
+    assert settings.model == "deepseek-v4-pro"
+
+
 def test_load_settings_missing_file_returns_defaults_and_logs(monkeypatch, caplog, tmp_path):
     path = tmp_path / "missing.json"
     monkeypatch.setattr(config, "CONFIG_FILE", path)

@@ -133,7 +133,7 @@ def test_save_then_status_reflects_key_immediately(monkeypatch, tmp_path):
         response = client.put(
             "/api/settings",
             json={
-                "base_url": "https://api.deepseek.com/v1",
+                "base_url": "https://api.deepseek.com",
                 "model": "deepseek-v4-pro",
                 "api_key": "test-key-without-secret",
             },
@@ -152,7 +152,7 @@ def test_test_connection_reports_missing_key(monkeypatch):
         response = client.post(
             "/api/settings/test-connection",
             json={
-                "base_url": "https://api.deepseek.com/v1",
+                "base_url": "https://api.deepseek.com",
                 "model": "deepseek-v4-pro",
             },
         )
@@ -168,7 +168,7 @@ def test_test_connection_reports_missing_key(monkeypatch):
 
 def test_test_connection_reports_http_status_without_response_body(monkeypatch):
     async def fake_test_connection(_settings):
-        request = httpx.Request("POST", "https://api.deepseek.com/v1/chat/completions")
+        request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
         response = httpx.Response(401, request=request, json={"error": {"message": "bad key"}})
         raise httpx.HTTPStatusError("unauthorized", request=request, response=response)
 
@@ -179,7 +179,7 @@ def test_test_connection_reports_http_status_without_response_body(monkeypatch):
         response = client.post(
             "/api/settings/test-connection",
             json={
-                "base_url": "https://api.deepseek.com/v1",
+                "base_url": "https://api.deepseek.com",
                 "model": "deepseek-v4-pro",
             },
         )
