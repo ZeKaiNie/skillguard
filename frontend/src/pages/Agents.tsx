@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Bot } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
-import { api, type Provider, type Skill } from "../api";
+import { api, type DiscoveryNode, type Provider, type Skill } from "../api";
 import { PageTitle } from "../components/ui";
 
 const labels: Record<string, string> = {
@@ -18,6 +18,7 @@ export function Agents() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [message, setMessage] = useState("");
   const [importingPath, setImportingPath] = useState<string | null>(null);
+  const [collapsedNodes, setCollapsedNodes] = useState<Set<string>>(new Set());
 
   const load = async () => {
     try {
@@ -60,6 +61,15 @@ export function Agents() {
     return "外部技能";
   };
 
+  const toggleNode = (nodeId: string) => {
+    setCollapsedNodes((current) => {
+      const next = new Set(current);
+      if (next.has(nodeId)) next.delete(nodeId);
+      else next.add(nodeId);
+      return next;
+    });
+  };
+
   return (
     <section>
       <PageTitle
@@ -75,13 +85,96 @@ export function Agents() {
               .map((item) => ({ skill, item })),
           );
           const installedPaths = new Set(installed.map(({ item }) => item.path));
-          const discoveredMetadata = new Map(
-            (provider.discovered_skills || []).map((item) => [item.path, item]),
+          const discovered = (
+            provider.discovery_nodes ||
+            provider.discovered_skills.map((item) => ({
+              ...item,
+              node_id: item.path,
+              discovery_root_id: item.source_root,
+              relative_path: item.path,
+              depth: 0,
+              parent_node_id: null,
+            }))
+          ).filter((item) => !installedPaths.has(item.path)) as DiscoveryNode[];
+          const childrenByParent = new Map<string | null, DiscoveryNode[]>();
+          discovered.forEach((item) => {
+            const children = childrenByParent.get(item.parent_node_id) || [];
+            children.push(item);
+            childrenByParent.set(item.parent_node_id, children);
+          });
+          childrenByParent.forEach((items) =>
+            items.sort((left, right) => left.relative_path.localeCompare(right.relative_path)),
           );
-          const discovered = (provider.skills || [])
-            .map((path) => discoveredMetadata.get(path))
-            .filter((item): item is NonNullable<typeof item> => Boolean(item))
-            .filter((item) => !installedPaths.has(item.path));
+          const descendantCount = (nodeId: string): number =>
+            (childrenByParent.get(nodeId) || []).reduce(
+              (total, child) => total + 1 + descendantCount(child.node_id),
+              0,
+            );
+          const renderDiscoveredNode = (item: DiscoveryNode): JSX.Element => {
+            const children = childrenByParent.get(item.node_id) || [];
+            const collapsed = collapsedNodes.has(item.node_id);
+            const nestedCount = descendantCount(item.node_id);
+            return (
+              <div
+                key={item.node_id}
+                className={item.depth ? "ml-5 border-l border-line pl-3" : ""}
+              >
+                <div className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-start gap-2">
+                      {children.length ? (
+                        <button
+                          className="mt-0.5 shrink-0 text-xs text-slate-400 hover:text-white"
+                          onClick={() => toggleNode(item.node_id)}
+                          aria-label={collapsed ? "展开子技能" : "折叠子技能"}
+                        >
+                          {collapsed ? "▶" : "▼"}
+                        </button>
+                      ) : (
+                        <span className="w-3 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 text-sm text-slate-300">
+                          <span className="truncate">{item.name}</span>
+                          {children.length ? (
+                            <span className="shrink-0 rounded-full bg-cyan/10 px-2 py-1 text-xs text-cyan-200">
+                              含 {nestedCount} 个子技能
+                            </span>
+                          ) : null}
+                          <span className="shrink-0 rounded-full bg-amber-400/15 px-2 py-1 text-xs text-amber-200">
+                            {sourceLabel(item.source_type)}
+                          </span>
+                        </div>
+                        <code className="mt-1 block truncate text-xs text-slate-500">
+                          {item.path}
+                        </code>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {nestedCount > 0 ? (
+                        <span className="text-xs text-amber-300/70">
+                          将生成 {nestedCount + 1} 条独立记录
+                        </span>
+                      ) : null}
+                      <button
+                        className="text-xs text-cyan hover:text-white disabled:text-slate-600"
+                        onClick={() => void importDiscovered(item.path)}
+                        disabled={importingPath === item.path}
+                      >
+                        {importingPath === item.path ? "导入中…" : "导入并审计"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {!collapsed && children.length ? (
+                  <div className="mt-2 space-y-2">{children.map(renderDiscoveredNode)}</div>
+                ) : null}
+              </div>
+            );
+          };
+          const discoveredRoots = (childrenByParent.get(null) || []).sort((left, right) =>
+            left.relative_path.localeCompare(right.relative_path),
+          );
           const defaultTargets = (provider.install_targets || []).filter((item) => item.default);
           return (
             <div className="panel overflow-hidden" key={provider.provider}>
@@ -176,34 +269,8 @@ export function Agents() {
                 <p className="text-xs text-amber-300/80">
                   以下技能来自 Agent 目录，未经 SkillGuard 审计；导入后才会进入技能库。
                 </p>
-                {discovered.length ? (
-                  discovered.map((item) => (
-                    <div
-                      className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3"
-                      key={item.path}
-                    >
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-sm text-slate-300">
-                            <span className="truncate">{item.name}</span>
-                            <span className="shrink-0 rounded-full bg-amber-400/15 px-2 py-1 text-xs text-amber-200">
-                              {sourceLabel(item.source_type)}
-                            </span>
-                          </div>
-                          <code className="mt-1 block truncate text-xs text-slate-500">
-                            {item.path}
-                          </code>
-                        </div>
-                        <button
-                          className="shrink-0 text-xs text-cyan hover:text-white disabled:text-slate-600"
-                          onClick={() => void importDiscovered(item.path)}
-                          disabled={importingPath === item.path}
-                        >
-                          {importingPath === item.path ? "导入中…" : "导入并审计"}
-                        </button>
-                      </div>
-                    </div>
-                  ))
+                {discoveredRoots.length ? (
+                  <div className="space-y-2">{discoveredRoots.map(renderDiscoveredNode)}</div>
                 ) : (
                   <div className="text-xs text-slate-600">暂无外部发现技能</div>
                 )}

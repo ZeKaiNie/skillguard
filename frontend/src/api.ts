@@ -179,6 +179,20 @@ export interface AgentSimReport {
     error?: string;
   } | null;
 }
+export interface DiscoveryNode {
+  node_id: string;
+  name: string;
+  path: string;
+  skill_file: string;
+  scope: string;
+  source_type: "external" | "plugin" | "builtin";
+  source_root: string;
+  discovery_root_id: string;
+  relative_path: string;
+  depth: number;
+  parent_node_id: string | null;
+}
+
 export interface Provider {
   provider: string;
   paths: { scope: string; path: string; source_type?: "external" | "plugin" | "builtin" }[];
@@ -191,6 +205,7 @@ export interface Provider {
     source_type: "external" | "plugin" | "builtin";
     source_root: string;
   }[];
+  discovery_nodes?: DiscoveryNode[];
   install_targets: { scope: string; path: string; default: boolean }[];
   scan_errors: string[];
 }
