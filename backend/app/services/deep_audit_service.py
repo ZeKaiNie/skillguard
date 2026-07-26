@@ -14,12 +14,19 @@ from ..audit.skill_parser import extract_code_blocks, parse_skill_md
 from .audit_service import audit_directory
 
 
-def _collect_code(root: Path) -> tuple[list[str], list[str]]:
+def _collect_code(
+    root: Path,
+    exclude_dirs: set[Path] | None = None,
+) -> tuple[list[str], list[str]]:
     """收集 SKILL.md 代码块和 supporting Python 文件。"""
+    excluded = {path.resolve() for path in (exclude_dirs or set())}
     blocks: list[str] = []
     languages: list[str] = []
     for path in root.rglob("*"):
         if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if any(resolved == directory or directory in resolved.parents for directory in excluded):
             continue
         suffix = path.suffix.lower()
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -75,11 +82,18 @@ def _strictest_risk_level(*levels: str) -> str:
     return max(levels, key=lambda item: rank.get(item, -1))
 
 
-def deep_audit_directory(root: Path, allow_unsafe_subprocess: bool = False) -> dict:
+def deep_audit_directory(
+    root: Path,
+    allow_unsafe_subprocess: bool = False,
+    exclude_dirs: set[Path] | None = None,
+) -> dict:
     """执行深度审计；Docker 不可用时默认安全降级，不运行宿主机子进程。"""
-    report = audit_directory(root)
+    if exclude_dirs:
+        report = audit_directory(root, exclude_dirs=exclude_dirs)
+    else:
+        report = audit_directory(root)
     agent_sim = _run_agent_sim_sync(root)
-    code_blocks, code_languages = _collect_code(root)
+    code_blocks, code_languages = _collect_code(root, exclude_dirs)
 
     if is_docker_available():
         backend = "docker"

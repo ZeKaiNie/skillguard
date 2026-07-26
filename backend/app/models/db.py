@@ -11,6 +11,11 @@ def now_utc() -> datetime:
 
 class Skill(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
+    parent_skill_id: Optional[int] = Field(default=None, index=True)
+    import_group_id: str = ""
+    relative_path: str = ""
+    depth: int = 0
+    legacy_flattened: bool = False
     name: str
     description: str = ""
     source_url: str = ""
@@ -18,6 +23,11 @@ class Skill(SQLModel, table=True):
     content_hash: str = ""
     skill_md_hash: str = ""
     file_hashes_json: str = "{}"
+    node_content_hash: str = ""
+    node_skill_md_hash: str = ""
+    node_file_hashes_json: str = "{}"
+    tree_content_hash: str = ""
+    tree_file_hashes_json: str = "{}"
     content_changed: bool = False
     local_path: str
     risk_level: str = "unknown"

@@ -11,12 +11,19 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def compute_content_fingerprint(root: Path) -> dict[str, Any]:
-    """计算 SKILL.md、逐文件 hash 和稳定的整体 tree hash。"""
+def _files_for_root(root: Path, excluded_dirs: set[Path] | None = None) -> dict[str, str]:
+    excluded = {path.resolve() for path in (excluded_dirs or set())}
     files: dict[str, str] = {}
     for path in sorted(item for item in root.rglob("*") if item.is_file()):
+        resolved = path.resolve()
+        if any(resolved == directory or directory in resolved.parents for directory in excluded):
+            continue
         relative = path.relative_to(root).as_posix()
         files[relative] = _sha256(path.read_bytes())
+    return files
+
+
+def _fingerprint_from_files(files: dict[str, str]) -> dict[str, Any]:
     skill_md_hash = files.get("SKILL.md", "")
     tree_material = "".join(
         f"{relative}\0{digest}\n" for relative, digest in sorted(files.items())
@@ -28,6 +35,36 @@ def compute_content_fingerprint(root: Path) -> dict[str, Any]:
         "tree_hash": tree_hash,
         "content_hash": tree_hash,
     }
+
+
+def compute_content_fingerprint(
+    root: Path,
+    *,
+    exclude_dirs: set[Path] | None = None,
+) -> dict[str, Any]:
+    """计算 SKILL.md、逐文件 hash 和稳定的整体 tree hash。"""
+    return _fingerprint_from_files(_files_for_root(root, exclude_dirs))
+
+
+def compute_skill_fingerprints(root: Path) -> dict[str, dict[str, Any]]:
+    """为每个嵌套技能计算自身指纹和覆盖后代的聚合指纹。"""
+    skill_dirs = sorted(
+        {path.parent for path in root.rglob("SKILL.md")},
+        key=lambda path: str(path),
+    )
+    result: dict[str, dict[str, Any]] = {}
+    for skill_dir in skill_dirs:
+        relative = skill_dir.relative_to(root).as_posix()
+        descendants = {
+            candidate
+            for candidate in skill_dirs
+            if candidate != skill_dir and skill_dir in candidate.parents
+        }
+        result[relative] = {
+            "node": compute_content_fingerprint(skill_dir, exclude_dirs=descendants),
+            "tree": compute_content_fingerprint(skill_dir),
+        }
+    return result
 
 
 def changed_files(previous_json: str, current: dict[str, Any]) -> list[str]:

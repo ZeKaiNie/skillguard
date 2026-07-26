@@ -86,6 +86,21 @@ def _report_with_baselines(
     )
 
 
+def _nested_skill_dirs(root: Path) -> set[Path]:
+    """返回 root 下嵌套技能目录，避免父节点重复审计子节点内容。"""
+    return {
+        path.parent
+        for path in root.rglob("SKILL.md")
+        if path.parent != root
+    }
+
+
+def _audit_exclude_dirs(skill: Skill) -> set[Path]:
+    if skill.legacy_flattened or not skill.import_group_id:
+        return set()
+    return _nested_skill_dirs(Path(skill.local_path))
+
+
 def _install_gate_reasons(skill: Skill) -> list[dict[str, str]]:
     """返回安装前必须显式确认的原因。"""
     try:
@@ -155,14 +170,31 @@ def _install_gate_reasons(skill: Skill) -> list[dict[str, str]]:
 
 def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
     saved = []
+    item_objects: list[tuple[dict, Skill]] = []
     for item in items:
         audit = item["audit"]
         source_url = item.get("source_url", "")
-        existing = session.exec(
-            select(Skill).where(Skill.name == item["name"], Skill.source_url == source_url)
-        ).first()
-        previous_files = existing.file_hashes_json if existing else "{}"
-        content_changed_flag = bool(existing and existing.content_hash != item["content_hash"])
+        import_group_id = item.get("import_group_id", "")
+        relative_path = item.get("relative_path", "")
+        query = select(Skill).where(
+            Skill.name == item["name"],
+            Skill.source_url == source_url,
+            Skill.relative_path == relative_path,
+        )
+        if import_group_id:
+            query = query.where(Skill.import_group_id == import_group_id)
+        else:
+            query = query.where(Skill.import_group_id == "")
+        existing = session.exec(query).first()
+        previous_files = (
+            existing.tree_file_hashes_json or existing.file_hashes_json
+            if existing
+            else "{}"
+        )
+        previous_hash = (
+            existing.tree_content_hash or existing.content_hash if existing else ""
+        )
+        content_changed_flag = bool(existing and previous_hash != item["content_hash"])
         if content_changed_flag:
             changed = changed_files(previous_files, {"file_hashes": item.get("file_hashes", {})})
             audit["content_changed"] = True
@@ -178,6 +210,21 @@ def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
             existing.content_hash = item["content_hash"]
             existing.skill_md_hash = item.get("skill_md_hash", "")
             existing.file_hashes_json = json.dumps(item.get("file_hashes", {}), ensure_ascii=False)
+            existing.parent_skill_id = None
+            existing.import_group_id = import_group_id
+            existing.relative_path = relative_path
+            existing.depth = item.get("depth", 0)
+            existing.legacy_flattened = item.get("legacy_flattened", existing.legacy_flattened)
+            existing.node_content_hash = item.get("node_content_hash", "")
+            existing.node_skill_md_hash = item.get("node_skill_md_hash", "")
+            existing.node_file_hashes_json = json.dumps(
+                item.get("node_file_hashes", {}), ensure_ascii=False
+            )
+            existing.tree_content_hash = item.get("tree_content_hash", item["content_hash"])
+            existing.tree_file_hashes_json = json.dumps(
+                item.get("tree_file_hashes", item.get("file_hashes", {})),
+                ensure_ascii=False,
+            )
             existing.content_changed = content_changed_flag
             existing.local_path = item["local_path"]
             existing.risk_level = audit.get("risk_level", "unknown")
@@ -197,9 +244,38 @@ def _persist_imported(items: list[dict], session: Session) -> list[Skill]:
                 local_path=item["local_path"],
                 risk_level=audit.get("risk_level", "unknown"),
                 audit_json=json.dumps(audit, ensure_ascii=False),
+                parent_skill_id=None,
+                import_group_id=import_group_id,
+                relative_path=relative_path,
+                depth=item.get("depth", 0),
+                legacy_flattened=item.get("legacy_flattened", not bool(import_group_id)),
+                node_content_hash=item.get("node_content_hash", ""),
+                node_skill_md_hash=item.get("node_skill_md_hash", ""),
+                node_file_hashes_json=json.dumps(
+                    item.get("node_file_hashes", {}), ensure_ascii=False
+                ),
+                tree_content_hash=item.get("tree_content_hash", item["content_hash"]),
+                tree_file_hashes_json=json.dumps(
+                    item.get("tree_file_hashes", item.get("file_hashes", {})),
+                    ensure_ascii=False,
+                ),
             )
         session.add(obj)
         saved.append(obj)
+        item_objects.append((item, obj))
+    session.flush()
+    object_by_path = {
+        (item.get("import_group_id", ""), item.get("relative_path", "")): obj
+        for item, obj in item_objects
+    }
+    for item, obj in item_objects:
+        parent_path = item.get("parent_relative_path")
+        obj.parent_skill_id = (
+            object_by_path[(item.get("import_group_id", ""), parent_path)].id
+            if parent_path is not None
+            else None
+        )
+        session.add(obj)
     session.commit()
     for obj in saved:
         session.refresh(obj)
@@ -212,6 +288,11 @@ def list_skills(session: Session = Depends(get_session)):
     return [
         {
             "id": skill.id,
+            "parent_skill_id": skill.parent_skill_id,
+            "import_group_id": skill.import_group_id,
+            "relative_path": skill.relative_path,
+            "depth": skill.depth,
+            "legacy_flattened": skill.legacy_flattened,
             "name": skill.name,
             "description": skill.description,
             "source_url": skill.source_url,
@@ -219,6 +300,8 @@ def list_skills(session: Session = Depends(get_session)):
             "content_hash": skill.content_hash,
             "skill_md_hash": skill.skill_md_hash,
             "content_changed": skill.content_changed,
+            "node_content_hash": skill.node_content_hash,
+            "tree_content_hash": skill.tree_content_hash,
             "local_path": skill.local_path,
             "risk_level": skill.risk_level,
             "status": skill.status,
@@ -284,9 +367,18 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
     if request.mode not in {"quick", "deep"}:
         raise HTTPException(400, "mode 必须是 quick 或 deep")
     fingerprint = compute_content_fingerprint(Path(skill.local_path))
+    exclude_dirs = _audit_exclude_dirs(skill)
+    node_fingerprint = compute_content_fingerprint(
+        Path(skill.local_path), exclude_dirs=exclude_dirs
+    )
     content_changed = bool(skill.content_hash and skill.content_hash != fingerprint["content_hash"])
     current_changed_files = (
-        changed_files(skill.file_hashes_json, fingerprint) if content_changed else []
+        changed_files(
+            skill.tree_file_hashes_json or skill.file_hashes_json,
+            fingerprint,
+        )
+        if content_changed
+        else []
     )
     cached = json.loads(skill.audit_json or "{}")
     cache_matches = audit_cache_matches(
@@ -308,9 +400,13 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
             deep_audit_directory,
             Path(skill.local_path),
             request.allow_unsafe_subprocess,
+            exclude_dirs,
         )
     else:
-        report = audit_directory(Path(skill.local_path))
+        if exclude_dirs:
+            report = audit_directory(Path(skill.local_path), exclude_dirs=exclude_dirs)
+        else:
+            report = audit_directory(Path(skill.local_path))
     if request.use_llm:
         try:
             await audit_skill_with_llm(Path(skill.local_path), report)
@@ -327,6 +423,12 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
         "files": fingerprint["file_hashes"],
         "tree": fingerprint["tree_hash"],
     }
+    report["node_content_fingerprint"] = {
+        "skill_md": node_fingerprint["skill_md_hash"],
+        "files": node_fingerprint["file_hashes"],
+        "tree": node_fingerprint["tree_hash"],
+    }
+    report["tree_content_fingerprint"] = report["content_fingerprint"]
     report["mode"] = request.mode
     report["llm_enabled"] = request.use_llm
     report["cache_hit"] = False
@@ -336,6 +438,15 @@ async def audit_skill(skill_id: int, body: AuditRequest | None = None, session: 
     skill.content_hash = fingerprint["content_hash"]
     skill.skill_md_hash = fingerprint["skill_md_hash"]
     skill.file_hashes_json = json.dumps(fingerprint["file_hashes"], ensure_ascii=False)
+    skill.node_content_hash = node_fingerprint["content_hash"]
+    skill.node_skill_md_hash = node_fingerprint["skill_md_hash"]
+    skill.node_file_hashes_json = json.dumps(
+        node_fingerprint["file_hashes"], ensure_ascii=False
+    )
+    skill.tree_content_hash = fingerprint["content_hash"]
+    skill.tree_file_hashes_json = json.dumps(
+        fingerprint["file_hashes"], ensure_ascii=False
+    )
     skill.content_changed = content_changed or skill.content_changed
     skill.audit_json = json.dumps(report, ensure_ascii=False)
     skill.risk_level = report["risk_level"]

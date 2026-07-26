@@ -12,8 +12,14 @@ def _high_confidence_finding(finding: dict, *, reason: str) -> dict:
     return finding
 
 
-def audit_directory(root: Path) -> dict:
+def audit_directory(root: Path, *, exclude_dirs: set[Path] | None = None) -> dict:
     """递归审计整个 skill 目录，避免只检查 SKILL.md 漏掉 scripts。"""
+    excluded = {path.resolve() for path in (exclude_dirs or set())}
+
+    def is_excluded(path: Path) -> bool:
+        resolved = path.resolve()
+        return any(resolved == directory or directory in resolved.parents for directory in excluded)
+
     md = root / "SKILL.md"
     content = md.read_text(encoding="utf-8", errors="replace")
     metadata = parse_skill_md(content)
@@ -45,6 +51,8 @@ def audit_directory(root: Path) -> dict:
         )
     for file in root.rglob("*"):
         if not file.is_file() or file.suffix.lower() not in {".md", ".py", ".sh", ".bash", ".js", ".ts", ".yml", ".yaml"}:
+            continue
+        if is_excluded(file):
             continue
         text = file.read_text(encoding="utf-8", errors="replace")
         if file == md:
