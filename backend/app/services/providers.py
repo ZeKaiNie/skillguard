@@ -1,6 +1,7 @@
 """各 Agent 的安装目标、技能目录适配表和外部技能发现。"""
 import hashlib
 import os
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ PROVIDERS = {
 }
 
 MAX_DISCOVERY_ENTRIES = 10_000
+MAX_DISCOVERY_TOTAL_ENTRIES = 200_000
 MAX_DISCOVERY_DEPTH = 32
 
 
@@ -41,6 +43,16 @@ class DiscoveryRoot:
     path: Path
     source_type: str = "external"
     glob: bool = False
+
+
+@dataclass
+class DiscoveryScan:
+    files: list[Path]
+    directories: list[Path]
+    scanned_entries: int
+    truncated: bool
+    errors: list[dict[str, str]]
+    subtrees: list[dict[str, Any]]
 
 
 DISCOVERY_ROOTS = {
@@ -129,39 +141,160 @@ def _expand_root(spec: DiscoveryRoot) -> tuple[list[Path], list[str]]:
         return [], [f"{spec.path}: {exc}"]
 
 
-def _iter_skill_files(root: Path) -> tuple[list[Path], list[str]]:
+def _scan_directory(
+    root: Path,
+    budget: int,
+    *,
+    recurse: bool = True,
+    prioritize_root_skill: bool = False,
+    limit_reason: str | None = None,
+) -> DiscoveryScan:
     found: list[Path] = []
-    errors: list[str] = []
-    pending = [(root, 0)]
+    directories: list[Path] = []
+    errors: list[dict[str, str]] = []
+    pending = deque([(root, 0)])
     visited = 0
-    while pending and visited < MAX_DISCOVERY_ENTRIES:
-        current, depth = pending.pop()
+    truncated = False
+    prioritized_skill = False
+    if prioritize_root_skill and budget > 0:
+        try:
+            skill_path = root / "SKILL.md"
+            prioritized_skill = skill_path.is_file() and not skill_path.is_symlink()
+        except OSError as exc:
+            errors.append({"path": str(root / "SKILL.md"), "reason": str(exc)})
+        if prioritized_skill:
+            found.append(root / "SKILL.md")
+            visited += 1
+
+    while pending and visited < budget:
+        current, depth = pending.popleft()
         try:
             entries = os.scandir(current)
         except OSError as exc:
-            errors.append(f"{current}: {exc}")
+            errors.append({"path": str(current), "reason": str(exc)})
             continue
         with entries:
-            for entry in entries:
-                if visited >= MAX_DISCOVERY_ENTRIES:
-                    errors.append(f"{root}: 扫描条目超过 {MAX_DISCOVERY_ENTRIES}，已截断")
-                    pending.clear()
+            while True:
+                try:
+                    entry = next(entries)
+                except StopIteration:
+                    break
+                except OSError as exc:
+                    errors.append({"path": str(current), "reason": str(exc)})
+                    break
+                if current == root and prioritized_skill and entry.name == "SKILL.md":
+                    continue
+                if visited >= budget:
+                    truncated = True
+                    errors.append(
+                        {
+                            "path": str(root),
+                            "reason": limit_reason or f"扫描条目超过 {budget}，已截断",
+                        }
+                    )
                     break
                 visited += 1
                 try:
                     if entry.is_file(follow_symlinks=False) and entry.name == "SKILL.md":
                         found.append(Path(entry.path))
                     elif (
-                        depth < MAX_DISCOVERY_DEPTH
-                        and entry.is_dir(follow_symlinks=False)
+                        entry.is_dir(follow_symlinks=False)
                         and not entry.is_symlink()
                     ):
-                        pending.append((Path(entry.path), depth + 1))
+                        directory = Path(entry.path)
+                        directories.append(directory)
+                        if recurse:
+                            if depth < MAX_DISCOVERY_DEPTH:
+                                pending.append((directory, depth + 1))
+                            else:
+                                truncated = True
+                                errors.append(
+                                    {
+                                        "path": str(directory),
+                                        "reason": f"扫描深度超过 {MAX_DISCOVERY_DEPTH}，已截断",
+                                    }
+                                )
                 except OSError as exc:
-                    errors.append(f"{entry.path}: {exc}")
-    if pending:
-        errors.append(f"{root}: 扫描深度超过 {MAX_DISCOVERY_DEPTH}，已截断")
-    return found, errors
+                    errors.append({"path": str(entry.path), "reason": str(exc)})
+        if truncated:
+            break
+
+    if pending and visited >= budget:
+        truncated = True
+        errors.append(
+            {
+                "path": str(root),
+                "reason": limit_reason or f"扫描条目超过 {budget}，已截断",
+            }
+        )
+    return DiscoveryScan(found, directories, visited, truncated, errors, [])
+
+
+def _iter_skill_files(root: Path) -> DiscoveryScan:
+    """为每个顶层子树保留独立预算，并设置宽松的 root 总量上限。"""
+    global_limit_reason = (
+        f"整个发现目录总量超过 {MAX_DISCOVERY_TOTAL_ENTRIES}，已截断"
+    )
+    subtree_limit_reason = (
+        f"技能目录内容超过 {MAX_DISCOVERY_ENTRIES}，该技能子树已截断"
+    )
+    root_scan = _scan_directory(
+        root,
+        MAX_DISCOVERY_TOTAL_ENTRIES,
+        recurse=False,
+        limit_reason=global_limit_reason,
+    )
+    files = list(root_scan.files)
+    errors = list(root_scan.errors)
+    scanned_entries = root_scan.scanned_entries
+    truncated = root_scan.truncated
+    subtrees: list[dict[str, Any]] = []
+
+    top_level_dirs = sorted(root_scan.directories, key=lambda path: str(path))
+    for directory in top_level_dirs:
+        remaining_total = MAX_DISCOVERY_TOTAL_ENTRIES - scanned_entries
+        if remaining_total <= 0:
+            subtree_scan = DiscoveryScan(
+                [],
+                [],
+                0,
+                True,
+                [{"path": str(root), "reason": global_limit_reason}],
+                [],
+            )
+            truncated = True
+        else:
+            subtree_budget = min(MAX_DISCOVERY_ENTRIES, remaining_total)
+            limit_reason = (
+                subtree_limit_reason
+                if subtree_budget == MAX_DISCOVERY_ENTRIES
+                else global_limit_reason
+            )
+            subtree_scan = _scan_directory(
+                directory,
+                subtree_budget,
+                prioritize_root_skill=True,
+                limit_reason=limit_reason,
+            )
+            scanned_entries += subtree_scan.scanned_entries
+            truncated = truncated or subtree_scan.truncated
+        files.extend(subtree_scan.files)
+        errors.extend(subtree_scan.errors)
+        subtrees.append(
+            {
+                "path": str(directory),
+                "scanned_entries": subtree_scan.scanned_entries,
+                "discovered_files": len(subtree_scan.files),
+                "truncated": subtree_scan.truncated,
+                "errors": subtree_scan.errors,
+            }
+        )
+        if scanned_entries >= MAX_DISCOVERY_TOTAL_ENTRIES:
+            truncated = True
+            errors.append({"path": str(root), "reason": global_limit_reason})
+            break
+
+    return DiscoveryScan(files, [], scanned_entries, truncated, errors, subtrees)
 
 
 def _discovery_node_id(path: Path) -> str:
@@ -231,6 +364,7 @@ def discover_providers() -> list[dict[str, Any]]:
         discovered = []
         discovery_nodes: dict[str, dict[str, Any]] = {}
         scan_errors = []
+        discovery_diagnostics = []
         for scope in ("user", "project"):
             for spec in _discovery_roots(name, scope):
                 roots, errors = _expand_root(spec)
@@ -251,17 +385,40 @@ def discover_providers() -> list[dict[str, Any]]:
                         }
                     )
                     try:
-                        files, errors = _iter_skill_files(path)
+                        scan = _iter_skill_files(path)
                     except OSError as exc:
-                        files, errors = [], [f"{path}: {exc}"]
-                    scan_errors.extend(errors)
-                    for node in _build_discovery_nodes(
-                        files,
+                        scan = DiscoveryScan(
+                            files=[],
+                            directories=[],
+                            scanned_entries=0,
+                            truncated=False,
+                            errors=[{"path": str(path), "reason": str(exc)}],
+                            subtrees=[],
+                        )
+                    scan_errors.extend(
+                        f"{error['path']}: {error['reason']}" for error in scan.errors
+                    )
+                    nodes = _build_discovery_nodes(
+                        scan.files,
                         scope=scope,
                         source_type=spec.source_type,
                         source_root=path,
-                    ):
+                    )
+                    for node in nodes:
                         discovery_nodes.setdefault(node["node_id"], node)
+                    discovery_diagnostics.append(
+                        {
+                            "scope": scope,
+                            "source_type": spec.source_type,
+                            "source_root": str(path),
+                            "scanned_entries": scan.scanned_entries,
+                            "discovered_files": len(scan.files),
+                            "discovered_nodes": len(nodes),
+                            "truncated": scan.truncated,
+                            "errors": scan.errors,
+                            "subtrees": scan.subtrees,
+                        }
+                    )
         discovered = sorted(discovery_nodes.values(), key=lambda item: item["path"])
         install_targets = []
         for scope in ("user", "project"):
@@ -285,6 +442,7 @@ def discover_providers() -> list[dict[str, Any]]:
                 "discovery_nodes": discovered,
                 "install_targets": install_targets,
                 "scan_errors": scan_errors,
+                "discovery_diagnostics": discovery_diagnostics,
             }
         )
     return result

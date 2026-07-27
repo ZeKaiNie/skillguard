@@ -209,6 +209,26 @@ export interface DiscoveryNode {
   relative_path: string;
   depth: number;
   parent_node_id: string | null;
+  state?: "unmanaged" | "installed";
+  installed?: boolean;
+  skill_id?: number | null;
+}
+export interface DiscoveryDiagnostic {
+  scope: string;
+  source_type: "external" | "plugin" | "builtin";
+  source_root: string;
+  scanned_entries: number;
+  discovered_files: number;
+  discovered_nodes: number;
+  truncated: boolean;
+  errors: Array<{ path: string; reason: string }>;
+  subtrees?: Array<{
+    path: string;
+    scanned_entries: number;
+    discovered_files: number;
+    truncated: boolean;
+    errors: Array<{ path: string; reason: string }>;
+  }>;
 }
 
 export interface Provider {
@@ -226,6 +246,7 @@ export interface Provider {
   discovery_nodes?: DiscoveryNode[];
   install_targets: { scope: string; path: string; default: boolean }[];
   scan_errors: string[];
+  discovery_diagnostics?: DiscoveryDiagnostic[];
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {

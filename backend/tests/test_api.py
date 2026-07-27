@@ -1,8 +1,12 @@
 import httpx
 from app.core.config import LLMSettings
+from app.core.db import engine
 from app.main import app
+from app.models.db import Skill
+from app.routers import providers as providers_router
 from app.routers import settings as settings_router
 from fastapi.testclient import TestClient
+from sqlmodel import Session
 
 
 def test_health_and_cors():
@@ -35,6 +39,46 @@ def test_system_status(monkeypatch):
 
     assert response.status_code == 200
     assert response.json() == {"docker_available": True, "llm_configured": True}
+
+
+def test_discovery_same_name_without_installation_remains_unmanaged(monkeypatch, tmp_path):
+    skill = Skill(name="same-name", local_path=str(tmp_path / "library-copy"))
+    with Session(engine) as session:
+        session.add(skill)
+        session.commit()
+        skill_id = skill.id
+
+    node_path = tmp_path / "agent-skills" / "same-name"
+    monkeypatch.setattr(
+        providers_router,
+        "discover_providers",
+        lambda: [
+            {
+                "provider": "antigravity",
+                "discovery_nodes": [
+                    {
+                        "node_id": "stable-node",
+                        "name": "same-name",
+                        "path": str(node_path),
+                    }
+                ],
+            }
+        ],
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.get("/api/providers")
+        assert response.status_code == 200
+        node = response.json()[0]["discovery_nodes"][0]
+        assert node["state"] == "unmanaged"
+        assert node["installed"] is False
+        assert node["skill_id"] is None
+    finally:
+        with Session(engine) as session:
+            existing = session.get(Skill, skill_id)
+            if existing:
+                session.delete(existing)
+                session.commit()
 
 
 def test_skill_detail_and_delete_return_not_found():
