@@ -84,9 +84,7 @@ export function Agents() {
               .filter((item) => item.provider === provider.provider)
               .map((item) => ({ skill, item })),
           );
-          const installedPaths = new Set(installed.map(({ item }) => item.path));
-          const discovered = (
-            provider.discovery_nodes ||
+          const discovered = (provider.discovery_nodes ||
             provider.discovered_skills.map((item) => ({
               ...item,
               node_id: item.path,
@@ -94,8 +92,7 @@ export function Agents() {
               relative_path: item.path,
               depth: 0,
               parent_node_id: null,
-            }))
-          ).filter((item) => !installedPaths.has(item.path)) as DiscoveryNode[];
+            }))) as DiscoveryNode[];
           const childrenByParent = new Map<string | null, DiscoveryNode[]>();
           discovered.forEach((item) => {
             const children = childrenByParent.get(item.parent_node_id) || [];
@@ -114,6 +111,8 @@ export function Agents() {
             const children = childrenByParent.get(item.node_id) || [];
             const collapsed = collapsedNodes.has(item.node_id);
             const nestedCount = descendantCount(item.node_id);
+            const state = item.state || "unmanaged";
+            const stateLabel = state === "installed" ? "已装载" : "未审计";
             return (
               <div
                 key={item.node_id}
@@ -144,6 +143,15 @@ export function Agents() {
                           <span className="shrink-0 rounded-full bg-amber-400/15 px-2 py-1 text-xs text-amber-200">
                             {sourceLabel(item.source_type)}
                           </span>
+                          <span
+                            className={
+                              state === "installed"
+                                ? "shrink-0 rounded-full bg-emerald-400/15 px-2 py-1 text-xs text-emerald-200"
+                                : "shrink-0 rounded-full bg-amber-400/15 px-2 py-1 text-xs text-amber-200"
+                            }
+                          >
+                            {stateLabel}
+                          </span>
                         </div>
                         <code className="mt-1 block truncate text-xs text-slate-500">
                           {item.path}
@@ -156,13 +164,17 @@ export function Agents() {
                           将产生 {nestedCount + 1} 个审计对象
                         </span>
                       ) : null}
-                      <button
-                        className="text-xs text-cyan hover:text-white disabled:text-slate-600"
-                        onClick={() => void importDiscovered(item.path)}
-                        disabled={importingPath === item.path}
-                      >
-                        {importingPath === item.path ? "导入中…" : "导入并审计"}
-                      </button>
+                      {state !== "installed" ? (
+                        <button
+                          className="text-xs text-cyan hover:text-white disabled:text-slate-600"
+                          onClick={() => void importDiscovered(item.path)}
+                          disabled={importingPath === item.path}
+                        >
+                          {importingPath === item.path ? "导入中…" : "导入并审计"}
+                        </button>
+                      ) : (
+                        <span className="text-xs text-emerald-300/80">当前已装载</span>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -172,9 +184,12 @@ export function Agents() {
               </div>
             );
           };
-          const discoveredRoots = (childrenByParent.get(null) || []).sort((left, right) =>
-            left.relative_path.localeCompare(right.relative_path),
-          );
+          const discoveredIds = new Set(discovered.map((item) => item.node_id));
+          const discoveredRoots = discovered
+            .filter(
+              (item) => item.parent_node_id === null || !discoveredIds.has(item.parent_node_id),
+            )
+            .sort((left, right) => left.relative_path.localeCompare(right.relative_path));
           const defaultTargets = (provider.install_targets || []).filter((item) => item.default);
           return (
             <div className="panel overflow-hidden" key={provider.provider}>
@@ -188,7 +203,7 @@ export function Agents() {
                       {labels[provider.provider] || provider.provider}
                     </h2>
                     <span className="text-xs text-slate-500">
-                      {installed.length} 个技能已装载 · {discovered.length} 个外部发现
+                      {installed.length} 个技能已装载 · {discovered.length} 个目录发现
                     </span>
                   </div>
                 </div>
@@ -275,9 +290,33 @@ export function Agents() {
                   <div className="text-xs text-slate-600">暂无外部发现技能</div>
                 )}
                 {provider.scan_errors?.length ? (
-                  <p className="text-xs text-amber-300/70">
-                    部分目录无法扫描，已跳过 {provider.scan_errors.length} 项。
-                  </p>
+                  <details className="rounded-lg border border-amber-400/20 bg-amber-400/5 p-3 text-xs text-amber-200">
+                    <summary className="cursor-pointer">
+                      发现扫描存在 {provider.scan_errors.length} 个问题，结果可能不完整
+                    </summary>
+                    <div className="mt-2 space-y-2 text-amber-100/80">
+                      {(provider.discovery_diagnostics || []).flatMap((diagnostic) =>
+                        diagnostic.errors.map((error) => (
+                          <div key={`${diagnostic.source_root}-${error.path}-${error.reason}`}>
+                            <div>
+                              <strong>
+                                {diagnostic.truncated
+                                  ? "该目录内容过多，结果不完整："
+                                  : "扫描失败："}
+                              </strong>{" "}
+                              <code>{error.path}</code>
+                            </div>
+                            <div>{error.reason}</div>
+                          </div>
+                        )),
+                      )}
+                      {!provider.discovery_diagnostics?.some(
+                        (diagnostic) => diagnostic.errors.length,
+                      ) ? (
+                        <div>{provider.scan_errors.join("；")}</div>
+                      ) : null}
+                    </div>
+                  </details>
                 ) : null}
               </div>
             </div>
