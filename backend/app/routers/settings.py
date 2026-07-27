@@ -73,6 +73,7 @@ def _settings_from_update(body: SettingsUpdate) -> LLMSettings:
         judge_model=current.judge_model if body.judge_model is None else body.judge_model,
         judge_api_key=judge_api_key,
         judge_consensus=judge_consensus,
+        enable_thinking=current.enable_thinking,
     )
 
 

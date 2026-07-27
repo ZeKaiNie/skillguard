@@ -11,6 +11,7 @@ import httpx
 from ..core.config import LLMSettings, load_settings
 
 USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+USAGE_DETAIL_FIELDS = ("reasoning_tokens", "cached_tokens")
 
 
 def _parse_json_content(message: dict[str, Any]) -> dict[str, Any]:
@@ -40,11 +41,20 @@ def _response_usage(payload: dict[str, Any]) -> dict[str, int] | None:
         return None
     if not any(field in usage for field in USAGE_FIELDS):
         return None
-    return {
+    result = {
         field: usage[field]
         for field in USAGE_FIELDS
         if isinstance(usage.get(field), int) and not isinstance(usage.get(field), bool)
     }
+    if not result:
+        return None
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
+        result["reasoning_tokens"] = details["reasoning_tokens"]
+    prompt_details = usage.get("prompt_tokens_details")
+    if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
+        result["cached_tokens"] = prompt_details["cached_tokens"]
+    return result
 
 
 def usage_record(role: str, settings: LLMSettings, result: dict[str, Any]) -> dict[str, Any]:
@@ -56,7 +66,7 @@ def usage_record(role: str, settings: LLMSettings, result: dict[str, Any]) -> di
             "model": settings.model,
             "usage_missing": True,
         }
-    return {
+    record = {
         "role": role,
         "model": settings.model,
         **{
@@ -68,6 +78,11 @@ def usage_record(role: str, settings: LLMSettings, result: dict[str, Any]) -> di
         },
         "usage_missing": False,
     }
+    for field in USAGE_DETAIL_FIELDS:
+        value = usage.get(field)
+        if isinstance(value, int) and not isinstance(value, bool):
+            record[field] = value
+    return record
 
 
 def usage_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -101,6 +116,38 @@ def usage_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
         "total_tokens": sum(int(record.get("total_tokens", 0)) for record in records),
         "usage_missing_calls": sum(int(bool(record.get("usage_missing"))) for record in records),
     }
+    detail_fields = {
+        field for record in records for field in USAGE_DETAIL_FIELDS if field in record
+    }
+    if detail_fields:
+        for field in detail_fields:
+            total[field] = sum(
+                int(record[field]) for record in records if field in record
+            )
+            total[f"{field}_known_calls"] = sum(field in record for record in records)
+            for item in grouped.values():
+                item[field] = 0
+                item[f"{field}_known_calls"] = 0
+        for record in records:
+            item = grouped[(str(record["role"]), str(record["model"]))]
+            for field in detail_fields:
+                if field in record:
+                    item[field] += int(record[field])
+                    item[f"{field}_known_calls"] += 1
+        if "reasoning_tokens" in detail_fields:
+            total["reasoning_completion_ratio"] = round(
+                total["reasoning_tokens"] / total["completion_tokens"]
+                if total["completion_tokens"]
+                else 0.0,
+                6,
+            )
+            for item in grouped.values():
+                item["reasoning_completion_ratio"] = round(
+                    item["reasoning_tokens"] / item["completion_tokens"]
+                    if item["completion_tokens"]
+                    else 0.0,
+                    6,
+                )
     return {"total": total, "by_role_model": list(grouped.values())}
 
 async def generate_json(
@@ -119,6 +166,8 @@ async def generate_json(
         "temperature": 0,
         "max_tokens": 4096,
     }
+    if settings.enable_thinking is not None:
+        body["enable_thinking"] = settings.enable_thinking
     async with httpx.AsyncClient(timeout=180) as client:
         for attempt in range(max_retries + 1):
             try:
