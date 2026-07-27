@@ -19,6 +19,7 @@ class LLMSettings(BaseModel):
     judge_api_key: str = ""
     judge_model: str = ""
     judge_consensus: int = 2
+    enable_thinking: bool | None = None
 
     def for_judge(self) -> "LLMSettings":
         """返回行为裁判配置；未单独配置时沿用审计模型配置。"""

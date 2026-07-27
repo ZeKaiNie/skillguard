@@ -52,6 +52,39 @@ def test_usage_summary_distinguishes_missing_usage_from_zero_tokens():
     }
 
 
+def test_response_usage_keeps_dashscope_token_details():
+    payload = {
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 8,
+            "total_tokens": 20,
+            "completion_tokens_details": {"reasoning_tokens": 6},
+            "prompt_tokens_details": {"cached_tokens": 3},
+        }
+    }
+
+    assert llm._response_usage(payload) == {
+        "prompt_tokens": 12,
+        "completion_tokens": 8,
+        "total_tokens": 20,
+        "reasoning_tokens": 6,
+        "cached_tokens": 3,
+    }
+
+
+def test_response_usage_missing_details_does_not_fabricate_values():
+    payload = {
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 8,
+            "total_tokens": 20,
+        }
+    }
+
+    assert "reasoning_tokens" not in llm._response_usage(payload)
+    assert "cached_tokens" not in llm._response_usage(payload)
+
+
 @pytest.mark.asyncio
 async def test_generate_json_exposes_response_usage(monkeypatch):
     class FakeResponse:

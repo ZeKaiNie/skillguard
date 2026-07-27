@@ -105,14 +105,25 @@ def git_metadata() -> tuple[str, bool]:
 
 def llm_settings() -> LLMSettings:
     """从环境变量构造评测配置，绝不写入 API key。"""
+    provider = os.getenv("SKILLGUARD_PROVIDER", "openai-compatible").lower()
+    thinking = os.getenv("SKILLGUARD_ENABLE_THINKING")
+    enable_thinking = (
+        None
+        if thinking is None
+        else thinking.strip().lower() in {"1", "true", "yes", "on"}
+    )
     return LLMSettings(
         base_url=os.getenv("SKILLGUARD_BASE_URL", "https://api.deepseek.com"),
-        api_key=os.getenv("DEEPSEEK_API_KEY", ""),
+        api_key=os.getenv(
+            "DASHSCOPE_API_KEY" if provider == "dashscope" else "DEEPSEEK_API_KEY",
+            "",
+        ),
         model=os.getenv("SKILLGUARD_MODEL", "deepseek-v4-pro"),
         judge_base_url=os.getenv("SKILLGUARD_JUDGE_BASE_URL", ""),
         judge_api_key=os.getenv("SKILLGUARD_JUDGE_API_KEY", ""),
         judge_model=os.getenv("SKILLGUARD_JUDGE_MODEL", ""),
         judge_consensus=2,
+        enable_thinking=enable_thinking,
     )
 
 
@@ -387,6 +398,14 @@ def config_for_run(
     resumed: bool,
 ) -> dict[str, Any]:
     judge = settings.for_judge()
+    provider = os.getenv("SKILLGUARD_PROVIDER", "openai-compatible")
+    thinking = (
+        "default"
+        if settings.enable_thinking is None
+        else "enabled"
+        if settings.enable_thinking
+        else "disabled"
+    )
     return {
         "commit_sha": commit,
         "working_tree_dirty": dirty,
@@ -409,6 +428,8 @@ def config_for_run(
         "prompt_schema_version": PROMPT_SCHEMA_VERSION,
         "audit_model": settings.model,
         "audit_base_url": settings.base_url,
+        "provider": provider,
+        "thinking_mode": thinking,
         "judge_model": judge.model if mode == "deep" else "N/A",
         "judge_base_url": judge.base_url if mode == "deep" else "N/A",
         "judge_consensus": settings.judge_consensus if mode == "deep" else "N/A",
@@ -428,6 +449,8 @@ def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
         "use_llm",
         "audit_model",
         "audit_base_url",
+        "provider",
+        "thinking_mode",
         "judge_model",
         "judge_base_url",
         "judge_consensus",
