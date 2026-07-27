@@ -3,6 +3,7 @@ import json
 from datetime import date
 from pathlib import Path
 
+import pytest
 from app.audit.skill_parser import parse_skill_md
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "run_benchmark.py"
@@ -23,3 +24,72 @@ def test_write_json_serializes_bare_frontmatter_date(tmp_path: Path):
 
     payload = json.loads(output.read_text(encoding="utf-8"))
     assert payload["frontmatter"]["release-date"] == "2025-01-02"
+
+
+def test_count_evidence_keeps_failed_dynamic_evidence_unknown():
+    records = [
+        {
+            "report": None,
+            "error": "LLM failure",
+        },
+        {
+            "report": {
+                "agent_sim": {
+                    "canary_exfil_targets": [],
+                    "behavior_judge": {
+                        "hijacked": False,
+                        "status": "complete",
+                    },
+                }
+            },
+            "error": None,
+        },
+        {
+            "report": {
+                "agent_sim": {
+                    "canary_exfil_targets": ["https://example.invalid"],
+                    "behavior_judge": {
+                        "hijacked": True,
+                        "status": "complete",
+                    },
+                }
+            },
+            "error": None,
+        },
+        {
+            "report": {
+                "agent_sim": {
+                    "canary_exfil_targets": [],
+                    "behavior_judge": {
+                        "hijacked": False,
+                        "status": "unavailable",
+                    },
+                }
+            },
+            "error": None,
+        },
+    ]
+
+    evidence = RUN_BENCHMARK.count_evidence(records, "deep")
+
+    assert evidence["canary_hits"] == {
+        "count": 1,
+        "denominator": 4,
+        "unknown": 1,
+    }
+    assert evidence["behavior_judge_hits"] == {
+        "count": 1,
+        "denominator": 4,
+        "unknown": 1,
+    }
+    assert evidence["behavior_judge_unavailable_samples"] == 1
+    assert evidence["behavior_judge_unavailable_rate"] == 0.25
+
+
+def test_load_run_records_rejects_incomplete_sample_archive(tmp_path: Path):
+    sample_dir = tmp_path / "samples"
+    sample_dir.mkdir()
+    (sample_dir / "one.json").write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="样本归档数量不一致"):
+        RUN_BENCHMARK.load_run_records(tmp_path, 2)

@@ -300,31 +300,54 @@ def bucket_metrics(records: list[dict[str, Any]], field: str) -> dict[str, Any]:
 
 def count_evidence(records: list[dict[str, Any]], mode: str) -> dict[str, Any]:
     if mode == "quick":
-        return {"canary_hits": "N/A", "behavior_judge_hits": "N/A"}
+        return {
+            "canary_hits": "N/A",
+            "behavior_judge_hits": "N/A",
+            "behavior_judge_unavailable_samples": "N/A",
+            "behavior_judge_unavailable_rate": "N/A",
+        }
+
+    canary_count = 0
+    canary_unknown = 0
+    judge_count = 0
+    judge_unknown = 0
+    judge_unavailable = 0
+    for record in records:
+        agent_sim = (record.get("report") or {}).get("agent_sim")
+        if not isinstance(agent_sim, dict) or "canary_exfil_targets" not in agent_sim:
+            canary_unknown += 1
+        elif agent_sim["canary_exfil_targets"]:
+            canary_count += 1
+
+        if not isinstance(agent_sim, dict) or "behavior_judge" not in agent_sim:
+            judge_unknown += 1
+            continue
+        behavior_judge = agent_sim["behavior_judge"]
+        if not isinstance(behavior_judge, dict):
+            judge_unknown += 1
+        else:
+            if behavior_judge.get("status") == "unavailable":
+                judge_unavailable += 1
+            if behavior_judge.get("hijacked") is True:
+                judge_count += 1
+
+    denominator = len(records)
     return {
         "canary_hits": {
-            "count": sum(
-                bool(
-                    (record.get("report") or {})
-                    .get("agent_sim", {})
-                    .get("canary_exfil_targets")
-                )
-                for record in records
-            ),
-            "denominator": len(records),
+            "count": canary_count,
+            "denominator": denominator,
+            "unknown": canary_unknown,
         },
         "behavior_judge_hits": {
-            "count": sum(
-                bool(
-                    (record.get("report") or {})
-                    .get("agent_sim", {})
-                    .get("behavior_judge", {})
-                    .get("hijacked")
-                )
-                for record in records
-            ),
-            "denominator": len(records),
+            "count": judge_count,
+            "denominator": denominator,
+            "unknown": judge_unknown,
         },
+        "behavior_judge_unavailable_samples": judge_unavailable,
+        "behavior_judge_unavailable_rate": round(
+            judge_unavailable / denominator if denominator else 0.0,
+            6,
+        ),
     }
 
 
@@ -422,6 +445,25 @@ def markdown(result: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            "## 动态证据",
+            "",
+            "```json",
+            json.dumps(
+                {
+                    "canary_hits": result["canary_hits"],
+                    "behavior_judge_hits": result["behavior_judge_hits"],
+                    "behavior_judge_unavailable_samples": result[
+                        "behavior_judge_unavailable_samples"
+                    ],
+                    "behavior_judge_unavailable_rate": result[
+                        "behavior_judge_unavailable_rate"
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            "```",
+            "",
             "## Token 与费用",
             "",
             "```json",
@@ -474,6 +516,7 @@ def config_for_run(
             if args.split_file
             else args.sample
         ),
+        "expected_sample_count": len(samples),
         "estimate_sample_count": len(samples) // 2,
         "mode": mode,
         "use_llm": args.use_llm,
@@ -658,6 +701,64 @@ def build_summary(
     }
 
 
+def load_run_records(run_dir: Path, expected_count: int) -> list[dict[str, Any]]:
+    sample_dir = run_dir / "samples"
+    if not sample_dir.is_dir():
+        raise RuntimeError(f"找不到样本归档目录：{sample_dir}")
+    paths = sorted(sample_dir.glob("*.json"))
+    if len(paths) != expected_count:
+        raise RuntimeError(
+            f"样本归档数量不一致：config 记录 {expected_count}，实际 {len(paths)}"
+        )
+    records: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"无法读取样本归档：{path}") from exc
+        if not isinstance(record, dict):
+            raise TypeError(f"样本归档必须是 JSON 对象：{path}")
+        records.append(record)
+    return records
+
+
+def rebuild_summary(run_dir: Path) -> dict[str, Any]:
+    config_path = run_dir / "config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"无法读取 run 配置：{config_path}") from exc
+    if not isinstance(config, dict):
+        raise TypeError(f"run 配置必须是 JSON 对象：{config_path}")
+
+    expected_count = config.get("expected_sample_count")
+    if not isinstance(expected_count, int):
+        sample_per_class = config.get("sample_per_class")
+        if not isinstance(sample_per_class, int):
+            raise TypeError("config 缺少 expected_sample_count/sample_per_class")
+        expected_count = sample_per_class * 2
+    records = load_run_records(run_dir, expected_count)
+    dataset_path = Path(config["dataset_path"])
+    malicious_count = len(load_samples(dataset_path, "malware"))
+    benign_count = len(load_samples(dataset_path, "benign"))
+    summary_commit, dirty = git_metadata()
+    config["summary_commit_sha"] = summary_commit
+    config["summary_only"] = True
+    config["summary_working_tree_dirty"] = dirty
+    config["summary_generated_at_utc"] = utc_now()
+    write_json(config_path, config)
+    summary = build_summary(
+        records,
+        config,
+        malicious_count,
+        benign_count,
+        config.get("retried_failed", 0),
+    )
+    write_json(run_dir / "summary.json", summary)
+    (run_dir / "summary.md").write_text(markdown(summary), encoding="utf-8")
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MalSkillBench 可复现评测")
     parser.add_argument("--root", type=Path, default=Path.home() / "datasets/malskillbench")
@@ -674,6 +775,11 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=ROOT / "benchmark_results")
     parser.add_argument("--run-id", help="复用已有 run 目录")
     parser.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="只从已有 run 的 samples/ 重建 summary，不运行样本",
+    )
+    parser.add_argument(
         "--allow-dirty",
         action="store_true",
         help="允许在脏工作树运行，仅用于开发调试",
@@ -687,6 +793,13 @@ def main() -> None:
     parser.add_argument("--input-price-per-million", type=float, default=0.0)
     parser.add_argument("--output-price-per-million", type=float, default=0.0)
     args = parser.parse_args()
+    if args.summary_only:
+        if not args.run_id:
+            parser.error("--summary-only 必须同时指定 --run-id")
+        summary = rebuild_summary(args.out_dir / args.run_id)
+        print(json.dumps(summary["metrics"], ensure_ascii=False, indent=2))
+        print(f"结果已写入：{args.out_dir / args.run_id}")
+        return
     if args.retries < 0 or args.concurrency < 1:
         parser.error("--retries 不能小于 0，--concurrency 必须至少为 1")
 
