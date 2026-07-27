@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -538,9 +538,16 @@ def read_complete_sample(path: Path) -> dict[str, Any] | None:
 
 def write_json(path: Path, value: Any) -> None:
     path.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(value, ensure_ascii=False, indent=2, default=json_default) + "\n",
         encoding="utf-8",
     )
+
+
+def json_default(value: Any) -> str:
+    """归档 YAML 产生的日期等非 JSON 原生值，不丢失其文本表示。"""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
 
 
 async def run_mode(
