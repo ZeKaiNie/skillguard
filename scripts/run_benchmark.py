@@ -79,6 +79,57 @@ def load_samples(root: Path, subset: str) -> list[dict[str, Any]]:
     return samples
 
 
+def load_split_samples(root: Path, split_file: Path) -> list[dict[str, Any]]:
+    """按冻结清单读取样本，拒绝清单外或标签不一致的目录。"""
+    try:
+        entries = json.loads(split_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"无法读取 split 清单：{split_file}") from exc
+    if not isinstance(entries, list):
+        raise TypeError(f"split 清单必须是 JSON 数组：{split_file}")
+    samples: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise TypeError("split 清单中的样本条目必须是对象")
+        skill_id = entry.get("skill_id")
+        label = entry.get("label")
+        if not isinstance(skill_id, str) or Path(skill_id).name != skill_id:
+            raise ValueError(f"非法 skill_id：{skill_id!r}")
+        if label not in {"malicious", "benign"}:
+            raise ValueError(f"非法样本标签：{label!r}")
+        subset = "malware" if label == "malicious" else "benign"
+        path = root / "Dataset" / "Skills" / subset / skill_id
+        if not path.is_dir():
+            raise FileNotFoundError(f"split 清单样本目录不存在：{path}")
+        vector, behavior, insertion = parse_labels(skill_id)
+        expected_vector = entry.get("vector")
+        expected_behavior = entry.get("behavior")
+        if label == "malicious" and (
+            vector != expected_vector or behavior != expected_behavior
+        ):
+            raise ValueError(f"split 清单标签与目录名不一致：{skill_id}")
+        if label == "benign" and (expected_vector is not None or expected_behavior is not None):
+            raise ValueError(f"良性样本不应带攻击标签：{skill_id}")
+        if label == "benign":
+            vector = behavior = insertion = None
+        samples.append(
+            {
+                "skill_id": skill_id,
+                "label": label,
+                "dir_path": str(path),
+                "vector": vector,
+                "behavior": behavior,
+                "insertion": insertion,
+                "split": "split_file",
+            }
+        )
+    return samples
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def sample_manifest_hash(samples: list[dict[str, Any]]) -> str:
     manifest = "\n".join(
         f"{sample['label']}\t{sample['skill_id']}\t{sample['dir_path']}"
@@ -393,9 +444,17 @@ def config_for_run(
         "utc_started_at": started_at,
         "utc_finished_at": None,
         "dataset_path": str(args.root),
+        "split_file": str(args.split_file) if args.split_file else None,
+        "split_file_sha256": (
+            file_sha256(args.split_file) if args.split_file else None
+        ),
         "dataset_sample_manifest_sha256": sample_manifest_hash(samples),
         "seed": args.seed,
-        "sample_per_class": args.sample,
+        "sample_per_class": (
+            sum(sample["label"] == "malicious" for sample in samples)
+            if args.split_file
+            else args.sample
+        ),
         "estimate_sample_count": len(samples) // 2,
         "mode": mode,
         "use_llm": args.use_llm,
@@ -421,6 +480,8 @@ def config_for_run(
 def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
     fields = (
         "commit_sha",
+        "split_file",
+        "split_file_sha256",
         "dataset_sample_manifest_sha256",
         "seed",
         "sample_per_class",
@@ -570,6 +631,11 @@ def build_summary(
 def main() -> None:
     parser = argparse.ArgumentParser(description="MalSkillBench 可复现评测")
     parser.add_argument("--root", type=Path, default=Path.home() / "datasets/malskillbench")
+    parser.add_argument(
+        "--split-file",
+        type=Path,
+        help="使用冻结 split 清单，不按 --seed 重新抽样",
+    )
     parser.add_argument("--sample", type=int, default=100, help="每类抽样数量")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mode", choices=("quick", "deep"), default="quick")
@@ -596,11 +662,14 @@ def main() -> None:
 
     malicious = load_samples(args.root, "malware")
     benign = load_samples(args.root, "benign")
-    rng = random.Random(args.seed)
-    selected = rng.sample(malicious, min(args.sample, len(malicious))) + rng.sample(
-        benign, min(args.sample, len(benign))
-    )
-    rng.shuffle(selected)
+    if args.split_file:
+        selected = load_split_samples(args.root, args.split_file)
+    else:
+        rng = random.Random(args.seed)
+        selected = rng.sample(malicious, min(args.sample, len(malicious))) + rng.sample(
+            benign, min(args.sample, len(benign))
+        )
+        rng.shuffle(selected)
     if args.estimate:
         estimate_rng = random.Random(args.seed)
         malicious_selected = [s for s in selected if s["label"] == "malicious"]
