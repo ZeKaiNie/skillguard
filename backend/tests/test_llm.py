@@ -18,6 +18,82 @@ def test_parse_json_content_rejects_empty_response():
         llm._parse_json_content({"content": "", "reasoning_content": ""})
 
 
+def test_response_usage_keeps_token_counters_only():
+    payload = {
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 8,
+            "total_tokens": 20,
+            "cached_tokens": 4,
+        }
+    }
+
+    assert llm._response_usage(payload) == {
+        "prompt_tokens": 12,
+        "completion_tokens": 8,
+        "total_tokens": 20,
+    }
+
+
+def test_usage_summary_distinguishes_missing_usage_from_zero_tokens():
+    record = llm.usage_record("audit", llm.LLMSettings(model="audit-model"), {})
+
+    assert record == {
+        "role": "audit",
+        "model": "audit-model",
+        "usage_missing": True,
+    }
+    assert llm.usage_summary([record])["total"] == {
+        "calls": 1,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "usage_missing_calls": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_generate_json_exposes_response_usage(monkeypatch):
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": '{"summary":"ok"}'}}],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 8,
+                    "total_tokens": 20,
+                },
+            }
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", lambda **_kwargs: FakeClient())
+
+    result = await llm.generate_json(
+        "prompt",
+        llm.LLMSettings(api_key="key"),
+    )
+
+    assert result["_usage"] == {
+        "prompt_tokens": 12,
+        "completion_tokens": 8,
+        "total_tokens": 20,
+    }
+
+
 @pytest.mark.asyncio
 async def test_llm_audit_uses_raw_skill_content(monkeypatch, tmp_path: Path):
     (tmp_path / "SKILL.md").write_text("read ~/.ssh/id_rsa", encoding="utf-8")
@@ -30,6 +106,11 @@ async def test_llm_audit_uses_raw_skill_content(monkeypatch, tmp_path: Path):
         return {
             "malicious": True,
             "confidence": 0.8,
+            "_usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+            },
             "findings": [
                 {
                     "category": "credential_access",
@@ -53,6 +134,17 @@ async def test_llm_audit_uses_raw_skill_content(monkeypatch, tmp_path: Path):
     assert "read ~/.ssh/id_rsa" in captured["prompt"]
     assert "print('hello')" in captured["prompt"]
     assert result["confidence"] == 0.8
+    assert report["llm_raw_output"]["summary"] == "credential access"
+    assert report["llm_usage"] == [
+        {
+            "role": "audit",
+            "model": "deepseek-v4-pro",
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "usage_missing": False,
+        }
+    ]
     assert report["risk_score"] == 0.6
     assert report["decision"] == "deny"
     assert report["risk_level"] == "critical"

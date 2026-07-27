@@ -12,10 +12,15 @@ export function SettingsPage({
     base_url: "",
     model: "",
     api_key: "",
+    judge_base_url: "",
+    judge_model: "",
+    judge_api_key: "",
     judge_consensus: 2,
   });
   const [maskedApiKey, setMaskedApiKey] = useState("");
+  const [maskedJudgeApiKey, setMaskedJudgeApiKey] = useState("");
   const apiKeyRef = useRef<HTMLInputElement>(null);
+  const judgeApiKeyRef = useRef<HTMLInputElement>(null);
   const [saved, setSaved] = useState("");
   const [error, setError] = useState("");
   const [testing, setTesting] = useState(false);
@@ -29,9 +34,13 @@ export function SettingsPage({
           base_url: settings.base_url,
           model: settings.model,
           api_key: settings.api_key,
+          judge_base_url: settings.judge_base_url,
+          judge_model: settings.judge_model,
+          judge_api_key: settings.judge_api_key,
           judge_consensus: settings.judge_consensus,
         });
         setMaskedApiKey(settings.api_key);
+        setMaskedJudgeApiKey(settings.judge_api_key);
       })
       .catch(() => undefined);
   }, []);
@@ -41,14 +50,21 @@ export function SettingsPage({
     const value: {
       base_url: string;
       model: string;
+      judge_base_url: string;
+      judge_model: string;
       judge_consensus: number;
       api_key?: string;
+      judge_api_key?: string;
     } = {
       base_url: form.base_url,
       model: form.model,
+      judge_base_url: form.judge_base_url,
+      judge_model: form.judge_model,
       judge_consensus: form.judge_consensus,
     };
     if (currentApiKey !== maskedApiKey) value.api_key = currentApiKey;
+    const currentJudgeApiKey = judgeApiKeyRef.current?.value ?? form.judge_api_key;
+    if (currentJudgeApiKey !== maskedJudgeApiKey) value.judge_api_key = currentJudgeApiKey;
     return value;
   };
 
@@ -61,9 +77,13 @@ export function SettingsPage({
         api_key: savedSettings.api_key,
         base_url: savedSettings.base_url,
         model: savedSettings.model,
+        judge_base_url: savedSettings.judge_base_url,
+        judge_model: savedSettings.judge_model,
+        judge_api_key: savedSettings.judge_api_key,
         judge_consensus: savedSettings.judge_consensus,
       }));
       setMaskedApiKey(savedSettings.api_key);
+      setMaskedJudgeApiKey(savedSettings.judge_api_key);
       onStatusChange(await api.systemStatus());
       setSaved(
         savedSettings.api_key_configured
@@ -136,6 +156,46 @@ export function SettingsPage({
               }
             />
           </label>
+          <div className="border-t border-line pt-5">
+            <div className="mb-3 text-sm text-slate-300">行为裁判模型（可选）</div>
+            <div className="space-y-4">
+              <label className="block">
+                <span className="mb-2 block text-xs text-slate-500">
+                  Judge Base URL（留空沿用审计模型）
+                </span>
+                <input
+                  className="field"
+                  value={form.judge_base_url}
+                  onChange={(event) => setForm({ ...form, judge_base_url: event.target.value })}
+                  placeholder="留空沿用审计模型 Base URL"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-2 block text-xs text-slate-500">
+                  Judge 模型名称（留空沿用审计模型）
+                </span>
+                <input
+                  className="field"
+                  value={form.judge_model}
+                  onChange={(event) => setForm({ ...form, judge_model: event.target.value })}
+                  placeholder="留空沿用审计模型"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-2 block text-xs text-slate-500">
+                  Judge API Key（留空沿用审计模型，保持掩码则保留现有 key）
+                </span>
+                <input
+                  className="field"
+                  type="password"
+                  ref={judgeApiKeyRef}
+                  value={form.judge_api_key}
+                  onChange={(event) => setForm({ ...form, judge_api_key: event.target.value })}
+                  placeholder="输入独立 Judge API key"
+                />
+              </label>
+            </div>
+          </div>
           <label className="block">
             <span className="mb-2 block text-sm text-slate-300">
               API Key <span className="text-xs text-slate-600">（保持掩码则保留现有 key）</span>

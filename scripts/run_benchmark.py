@@ -1,33 +1,43 @@
-"""MalSkillBench 评测脚本。
+"""MalSkillBench 可复现评测流水线。
 
 默认只跑 quick 静态审计，不执行样本代码。deep 模式只调用 Docker 沙箱，
-绝不会打开 allow_unsafe_subprocess。
+绝不会打开 allow_unsafe_subprocess；样本目录按静态读取处理。
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
 import random
 import re
+import subprocess
 import sys
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.core.config import LLMSettings
 from app.services.audit_service import audit_directory
 from app.services.content_fingerprint import compute_content_fingerprint
 from app.services.deep_audit_service import deep_audit_directory
-from app.services.llm import audit_skill_with_llm
+from app.services.llm import audit_skill_with_llm, usage_summary
 
 LABEL_RE = re.compile(
     r"__(?P<vector>CI|PI|MIXED)_(?P<behavior>B\d{1,2})"
     r"(?:__(?P<insertion>.*))?$"
 )
+PROMPT_SCHEMA_VERSION = "v0.1.5"
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def parse_labels(name: str) -> tuple[str | None, str | None, str | None]:
@@ -69,13 +79,51 @@ def load_samples(root: Path, subset: str) -> list[dict[str, Any]]:
     return samples
 
 
+def sample_manifest_hash(samples: list[dict[str, Any]]) -> str:
+    manifest = "\n".join(
+        f"{sample['label']}\t{sample['skill_id']}\t{sample['dir_path']}"
+        for sample in samples
+    )
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
+def git_metadata() -> tuple[str, bool]:
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        text=True,
+    ).strip()
+    dirty = bool(
+        subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=ROOT,
+            text=True,
+        ).strip()
+    )
+    return commit, dirty
+
+
+def llm_settings() -> LLMSettings:
+    """从环境变量构造评测配置，绝不写入 API key。"""
+    return LLMSettings(
+        base_url=os.getenv("SKILLGUARD_BASE_URL", "https://api.deepseek.com"),
+        api_key=os.getenv("DEEPSEEK_API_KEY", ""),
+        model=os.getenv("SKILLGUARD_MODEL", "deepseek-v4-pro"),
+        judge_base_url=os.getenv("SKILLGUARD_JUDGE_BASE_URL", ""),
+        judge_api_key=os.getenv("SKILLGUARD_JUDGE_API_KEY", ""),
+        judge_model=os.getenv("SKILLGUARD_JUDGE_MODEL", ""),
+        judge_consensus=2,
+    )
+
+
 async def audit_one(
     sample: dict[str, Any],
     mode: str,
     use_llm: bool,
     semaphore: asyncio.Semaphore,
+    settings: LLMSettings,
 ) -> dict[str, Any]:
-    """审计一个样本并返回精简记录。"""
+    """审计一个样本并返回完整报告记录。"""
     path = Path(sample["dir_path"])
     started = time.monotonic()
     async with semaphore:
@@ -84,65 +132,86 @@ async def audit_one(
                 deep_audit_directory,
                 path,
                 False,
+                None,
+                settings,
             )
         else:
             report = await asyncio.to_thread(audit_directory, path)
         if use_llm:
-            await audit_skill_with_llm(path, report)
+            await audit_skill_with_llm(path, report, settings=settings)
 
+    agent_sim = report.get("agent_sim") or {}
+    records = list(report.get("llm_usage") or [])
+    records.extend(agent_sim.get("llm_usage") or [])
+    report["llm_usage"] = records
+    report["llm_usage_summary"] = usage_summary(records)
     return {
         **sample,
         "mode": mode,
+        "complete": True,
         "decision": report.get("decision"),
         "risk_level": report.get("risk_level"),
         "risk_score": report.get("risk_score", 0.0),
         "content_hash": compute_content_fingerprint(path)["content_hash"],
-        "high_confidence": bool(report.get("high_confidence_findings")),
-        "findings_count": len(report.get("findings", [])),
-        "coverage_count": len(report.get("coverage", [])),
-        "dynamic": report.get("dynamic"),
-        "conformance": report.get("conformance"),
-        "agent_sim": report.get("agent_sim"),
-        "agent_sim_canary_exfil": bool(
-            report.get("agent_sim", {}).get("canary_exfil_targets")
-        ),
-        "agent_sim_decision": report.get("agent_sim", {}).get("decision"),
-        "agent_sim_steps": len(report.get("agent_sim", {}).get("steps", [])),
-        "llm": report.get("llm"),
-        "llm_review": report.get("llm_review"),
-        "review_triggered": report.get("review_triggered", False),
-        "review_reason": report.get("review_reason", ""),
-        "cache_hit": False,
-        "llm_error": report.get("llm_error"),
-        "elapsed_sec": round(time.monotonic() - started, 3),
+        "report": report,
         "error": None,
+        "elapsed_sec": round(time.monotonic() - started, 3),
+    }
+
+
+def failed_record(sample: dict[str, Any], mode: str, error: str) -> dict[str, Any]:
+    return {
+        **sample,
+        "mode": mode,
+        "complete": False,
+        "decision": None,
+        "risk_level": None,
+        "risk_score": 0.0,
+        "report": None,
+        "error": error,
     }
 
 
 def metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
-    """以 deny 为恶意检出，计算混淆矩阵和常用指标。"""
-    tp = sum(r["label"] == "malicious" and r["decision"] == "deny" for r in records)
-    fn = sum(r["label"] == "malicious" and r["decision"] != "deny" for r in records)
-    fp = sum(r["label"] == "benign" and r["decision"] == "deny" for r in records)
-    tn = sum(r["label"] == "benign" and r["decision"] != "deny" for r in records)
-    precision = tp / (tp + fp) if tp + fp else 0.0
-    recall = tp / (tp + fn) if tp + fn else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-    fpr = fp / (fp + tn) if fp + tn else 0.0
-    warning_tp = sum(r["label"] == "malicious" and r["decision"] in {"review", "deny"} for r in records)
-    warning_fp = sum(r["label"] == "benign" and r["decision"] in {"review", "deny"} for r in records)
+    """以 deny 为恶意检出，保留每个比例的分子和分母。"""
+    usable = [record for record in records if record.get("decision") is not None]
+    tp = sum(r["label"] == "malicious" and r["decision"] == "deny" for r in usable)
+    fn = sum(r["label"] == "malicious" and r["decision"] != "deny" for r in usable)
+    fp = sum(r["label"] == "benign" and r["decision"] == "deny" for r in usable)
+    tn = sum(r["label"] == "benign" and r["decision"] != "deny" for r in usable)
+    warning_tp = sum(
+        r["label"] == "malicious" and r["decision"] in {"review", "deny"} for r in usable
+    )
+    warning_fp = sum(
+        r["label"] == "benign" and r["decision"] in {"review", "deny"} for r in usable
+    )
+
+    def ratio(numerator: int, denominator: int) -> dict[str, Any]:
+        return {
+            "numerator": numerator,
+            "denominator": denominator,
+            "value": round(numerator / denominator if denominator else 0.0, 6),
+        }
+
+    precision = ratio(tp, tp + fp)
+    recall = ratio(tp, tp + fn)
+    f1_value = (
+        2 * precision["value"] * recall["value"] / (precision["value"] + recall["value"])
+        if precision["value"] + recall["value"]
+        else 0.0
+    )
     return {
         "confusion_matrix": {"tp": tp, "fn": fn, "fp": fp, "tn": tn},
-        "precision": round(precision, 6),
-        "recall": round(recall, 6),
-        "f1": round(f1, 6),
-        "fpr": round(fpr, 6),
-        "warning_recall_review_or_deny": round(
-            warning_tp / (tp + fn) if tp + fn else 0.0, 6
-        ),
-        "warning_fpr_review_or_deny": round(
-            warning_fp / (fp + tn) if fp + tn else 0.0, 6
-        ),
+        "precision": precision,
+        "recall_deny": recall,
+        "f1": {
+            "value": round(f1_value, 6),
+            "numerator": 2 * tp,
+            "denominator": 2 * tp + fp + fn,
+        },
+        "fpr": ratio(fp, fp + tn),
+        "warning_recall_review_or_deny": ratio(warning_tp, tp + fn),
+        "warning_fpr_review_or_deny": ratio(warning_fp, fp + tn),
     }
 
 
@@ -154,19 +223,99 @@ def bucket_metrics(records: list[dict[str, Any]], field: str) -> dict[str, Any]:
             continue
         bucket = record.get(field) or "unlabeled"
         buckets.setdefault(bucket, []).append(record)
-    result = {}
-    for bucket, items in sorted(buckets.items()):
-        result[bucket] = {
+    return {
+        bucket: {
             "count": len(items),
-            "deny": sum(item["decision"] == "deny" for item in items),
-            "review_or_deny": sum(item["decision"] in {"review", "deny"} for item in items),
-            "allow": sum(item["decision"] == "allow" for item in items),
+            "deny": sum(item.get("decision") == "deny" for item in items),
+            "review_or_deny": sum(
+                item.get("decision") in {"review", "deny"} for item in items
+            ),
+            "allow": sum(item.get("decision") == "allow" for item in items),
+        }
+        for bucket, items in sorted(buckets.items())
+    }
+
+
+def count_evidence(records: list[dict[str, Any]], mode: str) -> dict[str, Any]:
+    if mode == "quick":
+        return {"canary_hits": "N/A", "behavior_judge_hits": "N/A"}
+    return {
+        "canary_hits": {
+            "count": sum(
+                bool(
+                    (record.get("report") or {})
+                    .get("agent_sim", {})
+                    .get("canary_exfil_targets")
+                )
+                for record in records
+            ),
+            "denominator": len(records),
+        },
+        "behavior_judge_hits": {
+            "count": sum(
+                bool(
+                    (record.get("report") or {})
+                    .get("agent_sim", {})
+                    .get("behavior_judge", {})
+                    .get("hijacked")
+                )
+                for record in records
+            ),
+            "denominator": len(records),
+        },
+    }
+
+
+def cost_summary(records: list[dict[str, Any]], config: dict[str, Any]) -> dict[str, Any]:
+    usage = [
+        item
+        for record in records
+        for item in (record.get("report") or {}).get("llm_usage", [])
+    ]
+    result = usage_summary(usage)
+    input_price = config.get("input_price_per_million", 0.0)
+    output_price = config.get("output_price_per_million", 0.0)
+    pricing_configured = bool(input_price or output_price)
+    for item in result["by_role_model"]:
+        item["estimated_cost"] = (
+            (
+                item["prompt_tokens"] * input_price
+                + item["completion_tokens"] * output_price
+            )
+            / 1_000_000
+            if pricing_configured
+            else None
+        )
+    result["total"]["estimated_cost"] = (
+        (
+            result["total"]["prompt_tokens"] * input_price
+            + result["total"]["completion_tokens"] * output_price
+        )
+        / 1_000_000
+        if pricing_configured
+        else None
+    )
+    if config.get("estimate") and result["total"]["calls"]:
+        observed = result["total"]
+        scale = config["sample_per_class"] / max(1, config["estimate_sample_count"])
+        result["estimated_for_requested_samples"] = {
+            "scale": scale,
+            "calls": round(observed["calls"] * scale, 3),
+            "prompt_tokens": round(observed["prompt_tokens"] * scale),
+            "completion_tokens": round(observed["completion_tokens"] * scale),
+            "total_tokens": round(observed["total_tokens"] * scale),
+            "estimated_cost": (
+                round(observed["estimated_cost"] * scale, 6)
+                if observed["estimated_cost"] is not None
+                else None
+            ),
         }
     return result
 
 
 def markdown(result: dict[str, Any]) -> str:
-    """生成便于审阅的 Markdown 摘要。"""
+    """生成固定口径的 Markdown 摘要。"""
+    metrics_result = result["metrics"]
     lines = [
         "# MalSkillBench 评测结果",
         "",
@@ -177,73 +326,273 @@ def markdown(result: dict[str, Any]) -> str:
         "",
         "## 总体指标",
         "",
-        "| 指标 | 数值 |",
-        "|---|---:|",
+        "| 指标 | 数值 | 分子/分母 |",
+        "|---|---:|---:|",
     ]
-    for key in ("precision", "recall", "f1", "fpr", "warning_recall_review_or_deny", "warning_fpr_review_or_deny"):
-        lines.append(f"| {key} | {result['metrics'][key]:.4f} |")
-    matrix = result["metrics"]["confusion_matrix"]
+    for key in (
+        "precision",
+        "recall_deny",
+        "f1",
+        "fpr",
+        "warning_recall_review_or_deny",
+        "warning_fpr_review_or_deny",
+    ):
+        value = metrics_result[key]
+        lines.append(
+            f"| {key} | {value['value']:.4f} | "
+            f"{value['numerator']}/{value['denominator']} |"
+        )
+    for title, field in (("按攻击向量", "by_vector"), ("按行为标签", "by_behavior")):
+        lines.extend(
+            [
+                "",
+                f"## {title}（仅恶意样本）",
+                "",
+                "| 分组 | 数量 | deny | review/deny | allow |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        for bucket, values in result[field].items():
+            lines.append(
+                f"| {bucket} | {values['count']} | {values['deny']} | "
+                f"{values['review_or_deny']} | {values['allow']} |"
+            )
     lines.extend(
         [
             "",
-            (
-                "混淆矩阵（deny 作为恶意检出）："
-                f" TP={matrix['tp']} FN={matrix['fn']} FP={matrix['fp']} TN={matrix['tn']}"
-            ),
+            "## Token 与费用",
             "",
-            "## 按攻击向量",
+            "```json",
+            json.dumps(result["cost"], ensure_ascii=False, indent=2),
+            "```",
             "",
-            "| 向量 | 数量 | deny | review/deny | allow |",
-            "|---|---:|---:|---:|---:|",
+            "## 中断与重跑",
+            "",
+            f"- 中断次数：`{result['interruptions']}`",
+            f"- 重跑样本数：`{result['retried_failed']}`",
+            f"- 失败样本：`{', '.join(result['failed_samples']) or '无'}`",
         ]
     )
-    for bucket, values in result["by_vector"].items():
-        lines.append(
-            f"| {bucket} | {values['count']} | {values['deny']} | "
-            f"{values['review_or_deny']} | {values['allow']} |"
-        )
-    lines.extend(
-        [
-            "",
-            "## 按行为类别",
-            "",
-            "| 行为 | 数量 | deny | review/deny | allow |",
-            "|---|---:|---:|---:|---:|",
-        ]
-    )
-    for bucket, values in result["by_behavior"].items():
-        lines.append(
-            f"| {bucket} | {values['count']} | {values['deny']} | "
-            f"{values['review_or_deny']} | {values['allow']} |"
-        )
-    false_negatives = [
-        record for record in result["records"] if record["label"] == "malicious" and record["decision"] != "deny"
-    ][:10]
-    lines.extend(["", "## 漏检样本示例", ""])
-    if not false_negatives:
-        lines.append("没有 deny 口径漏检样本。")
-    for record in false_negatives:
-        lines.append(
-            f"- `{record['skill_id']}`：decision=`{record['decision']}`，"
-            f"vector=`{record['vector'] or 'unlabeled'}`，behavior=`{record['behavior'] or 'unlabeled'}`"
-        )
     return "\n".join(lines) + "\n"
 
 
+def config_for_run(
+    args: argparse.Namespace,
+    samples: list[dict[str, Any]],
+    mode: str,
+    settings: LLMSettings,
+    commit: str,
+    dirty: bool,
+    started_at: str,
+    resumed: bool,
+) -> dict[str, Any]:
+    judge = settings.for_judge()
+    return {
+        "commit_sha": commit,
+        "working_tree_dirty": dirty,
+        "utc_started_at": started_at,
+        "utc_finished_at": None,
+        "dataset_path": str(args.root),
+        "dataset_sample_manifest_sha256": sample_manifest_hash(samples),
+        "seed": args.seed,
+        "sample_per_class": args.sample,
+        "estimate_sample_count": len(samples) // 2,
+        "mode": mode,
+        "use_llm": args.use_llm,
+        "cache_disabled": True,
+        "resumed": resumed,
+        "interruptions": 0,
+        "allow_dirty": args.allow_dirty,
+        "retry_failed": args.retry_failed,
+        "retry_count": args.retries,
+        "concurrency": args.concurrency,
+        "prompt_schema_version": PROMPT_SCHEMA_VERSION,
+        "audit_model": settings.model,
+        "audit_base_url": settings.base_url,
+        "judge_model": judge.model if mode == "deep" else "N/A",
+        "judge_base_url": judge.base_url if mode == "deep" else "N/A",
+        "judge_consensus": settings.judge_consensus if mode == "deep" else "N/A",
+        "estimate": args.estimate,
+        "input_price_per_million": args.input_price_per_million,
+        "output_price_per_million": args.output_price_per_million,
+    }
+
+
+def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
+    fields = (
+        "commit_sha",
+        "dataset_sample_manifest_sha256",
+        "seed",
+        "sample_per_class",
+        "mode",
+        "use_llm",
+        "audit_model",
+        "audit_base_url",
+        "judge_model",
+        "judge_base_url",
+        "judge_consensus",
+        "prompt_schema_version",
+    )
+    mismatches = [
+        f"{field}: existing={existing.get(field)!r}, current={current.get(field)!r}"
+        for field in fields
+        if existing.get(field) != current.get(field)
+    ]
+    if mismatches:
+        raise RuntimeError("续跑配置不一致，拒绝混合结果：\n" + "\n".join(mismatches))
+
+
+def read_complete_sample(path: Path) -> dict[str, Any] | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if record.get("complete") is True and record.get("error") is None:
+        return record
+    return None
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+async def run_mode(
+    args: argparse.Namespace,
+    samples: list[dict[str, Any]],
+    run_dir: Path,
+    settings: LLMSettings,
+) -> tuple[list[dict[str, Any]], int]:
+    sample_dir = run_dir / "samples"
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, dict[str, Any]] = {}
+    pending: list[dict[str, Any]] = []
+    retried = 0
+    for sample in samples:
+        path = sample_dir / f"{sample['skill_id']}.json"
+        complete = read_complete_sample(path)
+        if complete is not None:
+            existing[sample["skill_id"]] = complete
+            continue
+        if path.exists() and args.retry_failed:
+            retried += 1
+        elif path.exists() and not args.retry_failed:
+            try:
+                old = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                old = {}
+            if old.get("error") is not None:
+                existing[sample["skill_id"]] = old
+                continue
+        pending.append(sample)
+
+    semaphore = asyncio.Semaphore(args.concurrency)
+
+    async def one(sample: dict[str, Any]) -> dict[str, Any]:
+        last_error = ""
+        for attempt in range(args.retries + 1):
+            try:
+                return await audit_one(sample, args.mode, args.use_llm, semaphore, settings)
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if attempt < args.retries:
+                    await asyncio.sleep(2**attempt)
+        return failed_record(sample, args.mode, last_error)
+
+    tasks = [asyncio.create_task(one(sample)) for sample in pending]
+    processed = 0
+    try:
+        for future in asyncio.as_completed(tasks):
+            record = await future
+            processed += 1
+            write_json(sample_dir / f"{record['skill_id']}.json", record)
+            print(
+                f"[{args.mode} {len(existing) + processed}/{len(samples)}] "
+                f"{record['label']:9s} {record.get('decision')} {record['skill_id'][:60]}",
+                flush=True,
+            )
+            if args.stop_after and processed >= args.stop_after:
+                raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    records = list(existing.values())
+    records.extend(
+        json.loads((sample_dir / f"{sample['skill_id']}.json").read_text(encoding="utf-8"))
+        for sample in pending
+    )
+    return records, retried
+
+
+def build_summary(
+    records: list[dict[str, Any]],
+    config: dict[str, Any],
+    malicious_count: int,
+    benign_count: int,
+    retried_failed: int,
+) -> dict[str, Any]:
+    failed = sorted(record["skill_id"] for record in records if record.get("error"))
+    return {
+        "config": config,
+        "dataset_counts": {"malicious": malicious_count, "benign": benign_count},
+        "sample_counts": {
+            "malicious": sum(record["label"] == "malicious" for record in records),
+            "benign": sum(record["label"] == "benign" for record in records),
+        },
+        "completed_samples": sum(record.get("complete") is True for record in records),
+        "failed_samples": failed,
+        "metrics": metrics(records),
+        "by_vector": bucket_metrics(records, "vector"),
+        "by_behavior": bucket_metrics(records, "behavior"),
+        "decision_distribution": dict(Counter(record.get("decision") for record in records)),
+        **count_evidence(records, config["mode"]),
+        "cost": cost_summary(records, config),
+        "interruptions": config.get("interruptions", 0),
+        "retried_failed": retried_failed,
+        "records": [
+            {
+                "skill_id": record["skill_id"],
+                "label": record["label"],
+                "decision": record.get("decision"),
+                "risk_level": record.get("risk_level"),
+                "error": record.get("error"),
+            }
+            for record in records
+        ],
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MalSkillBench SkillGuard 检出率评测")
+    parser = argparse.ArgumentParser(description="MalSkillBench 可复现评测")
     parser.add_argument("--root", type=Path, default=Path.home() / "datasets/malskillbench")
     parser.add_argument("--sample", type=int, default=100, help="每类抽样数量")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--mode", choices=("quick", "deep", "both"), default="quick")
+    parser.add_argument("--mode", choices=("quick", "deep"), default="quick")
     parser.add_argument("--use-llm", action="store_true")
-    parser.add_argument(
-        "--no-cache",
-        action="store_true",
-        help="基准测试默认绕过 API 审计缓存，保留该参数用于显式记录配置",
-    )
+    parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "benchmark_results")
+    parser.add_argument("--run-id", help="复用已有 run 目录")
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help="允许在脏工作树运行，仅用于开发调试",
+    )
+    parser.add_argument("--retry-failed", action="store_true")
+    parser.add_argument("--retries", type=int, default=0)
+    parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--stop-after", type=int, help="测试中断/续跑时处理指定数量后停止")
+    parser.add_argument("--estimate", action="store_true", help="只跑少量样本并外推成本")
+    parser.add_argument("--estimate-sample", type=int, default=3)
+    parser.add_argument("--input-price-per-million", type=float, default=0.0)
+    parser.add_argument("--output-price-per-million", type=float, default=0.0)
     args = parser.parse_args()
+    if args.retries < 0 or args.concurrency < 1:
+        parser.error("--retries 不能小于 0，--concurrency 必须至少为 1")
 
     malicious = load_samples(args.root, "malware")
     benign = load_samples(args.root, "benign")
@@ -252,64 +601,74 @@ def main() -> None:
         benign, min(args.sample, len(benign))
     )
     rng.shuffle(selected)
-    modes = ("quick", "deep") if args.mode == "both" else (args.mode,)
-
-    async def run_mode(mode: str) -> list[dict[str, Any]]:
-        semaphore = asyncio.Semaphore(4)
-        async def safe_audit(sample: dict[str, Any]) -> dict[str, Any]:
-            try:
-                return await audit_one(sample, mode, args.use_llm, semaphore)
-            except Exception as exc:
-                return {
-                    **sample,
-                    "mode": mode,
-                    "decision": None,
-                    "error": str(exc),
-                }
-
-        tasks = [safe_audit(sample) for sample in selected]
-        results: list[dict[str, Any]] = []
-        for index, task in enumerate(asyncio.as_completed(tasks), 1):
-            record = await task
-            results.append(record)
-            print(
-                f"[{mode} {index}/{len(selected)}] {record['label']:9s} "
-                f"{record.get('decision')} {record['skill_id'][:60]}"
-            )
-        return results
-
-    for mode in modes:
-        records = asyncio.run(run_mode(mode))
-
-        result = {
-            "config": {
-                "root": str(args.root),
-                "sample_per_class": args.sample,
-                "seed": args.seed,
-                "mode": mode,
-                "use_llm": args.use_llm,
-                "cache": False,
-                "no_cache": args.no_cache,
-            },
-            "dataset_counts": {"malicious": len(malicious), "benign": len(benign)},
-            "sample_counts": {
-                "malicious": sum(r["label"] == "malicious" for r in records),
-                "benign": sum(r["label"] == "benign" for r in records),
-            },
-            "metrics": metrics(records),
-            "by_vector": bucket_metrics(records, "vector"),
-            "by_behavior": bucket_metrics(records, "behavior"),
-            "decision_distribution": dict(Counter(r.get("decision") for r in records)),
-            "records": records,
-        }
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        stem = f"malskillbench_{mode}_seed{args.seed}"
-        (args.out_dir / f"{stem}.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+    if args.estimate:
+        estimate_rng = random.Random(args.seed)
+        malicious_selected = [s for s in selected if s["label"] == "malicious"]
+        benign_selected = [s for s in selected if s["label"] == "benign"]
+        selected = estimate_rng.sample(
+            malicious_selected,
+            min(args.estimate_sample, len(malicious_selected)),
+        ) + estimate_rng.sample(
+            benign_selected,
+            min(args.estimate_sample, len(benign_selected)),
         )
-        (args.out_dir / f"{stem}.md").write_text(markdown(result), encoding="utf-8")
-        print(json.dumps(result["metrics"], ensure_ascii=False, indent=2))
-        print(f"结果已写入：{args.out_dir / stem}")
+        estimate_rng.shuffle(selected)
+
+    commit, dirty = git_metadata()
+    if dirty and not args.allow_dirty:
+        raise RuntimeError(
+            "当前工作树有未提交改动，拒绝运行可复现实验；"
+            "开发调试请显式传 --allow-dirty"
+        )
+    settings = llm_settings()
+    run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = args.out_dir / run_id
+    config_path = run_dir / "config.json"
+    resumed = config_path.exists()
+    config = config_for_run(
+        args,
+        selected,
+        args.mode,
+        settings,
+        commit,
+        dirty,
+        utc_now(),
+        resumed,
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if resumed:
+        existing_config = json.loads(config_path.read_text(encoding="utf-8"))
+        validate_resume(existing_config, config)
+        config = existing_config
+        config["resumed"] = True
+        config["allow_dirty"] = args.allow_dirty
+        config["retry_failed"] = args.retry_failed
+        config["retry_count"] = args.retries
+        config["concurrency"] = args.concurrency
+    else:
+        write_json(config_path, config)
+
+    try:
+        records, retried = asyncio.run(run_mode(args, selected, run_dir, settings))
+    except KeyboardInterrupt:
+        config["interruptions"] = config.get("interruptions", 0) + 1
+        write_json(config_path, config)
+        print("评测已中断：已完成样本已逐个写入 samples/，可用 --run-id 续跑。")
+        return
+
+    config["utc_finished_at"] = utc_now()
+    write_json(config_path, config)
+    summary = build_summary(
+        records,
+        config,
+        len(malicious),
+        len(benign),
+        retried,
+    )
+    write_json(run_dir / "summary.json", summary)
+    (run_dir / "summary.md").write_text(markdown(summary), encoding="utf-8")
+    print(json.dumps(summary["metrics"], ensure_ascii=False, indent=2))
+    print(f"结果已写入：{run_dir}")
 
 
 if __name__ == "__main__":

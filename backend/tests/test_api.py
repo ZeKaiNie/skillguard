@@ -103,6 +103,34 @@ def test_masked_api_key_is_not_saved(monkeypatch):
     assert saved[0].api_key == "secret-key"
 
 
+def test_masked_judge_api_key_is_not_saved(monkeypatch):
+    current = LLMSettings(
+        api_key="audit-key",
+        judge_base_url="https://judge.example/v1",
+        judge_model="judge-model",
+        judge_api_key="judge-secret",
+    )
+    saved: list[LLMSettings] = []
+    monkeypatch.setattr(settings_router, "load_settings", lambda: current)
+    monkeypatch.setattr(settings_router, "save_settings", lambda value: saved.append(value) or value)
+
+    with TestClient(app) as client:
+        response = client.put(
+            "/api/settings",
+            json={
+                "base_url": current.base_url,
+                "model": current.model,
+                "judge_base_url": current.judge_base_url,
+                "judge_model": current.judge_model,
+                "judge_api_key": "judg...cret",
+            },
+        )
+
+    assert response.status_code == 200
+    assert saved[0].judge_api_key == "judge-secret"
+    assert response.json()["judge_api_key_configured"] is True
+
+
 def test_real_api_key_containing_ellipsis_is_saved(monkeypatch):
     current = LLMSettings(api_key="old-secret")
     saved: list[LLMSettings] = []

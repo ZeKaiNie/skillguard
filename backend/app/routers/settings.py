@@ -19,8 +19,11 @@ def masked(value: str) -> str:
 class SettingsUpdate(BaseModel):
     base_url: str
     model: str
+    judge_base_url: str | None = None
+    judge_model: str | None = None
     judge_consensus: int | None = None
     api_key: str | None = None
+    judge_api_key: str | None = None
 
 
 class ConnectionTestResponse(BaseModel):
@@ -53,37 +56,49 @@ def _settings_from_update(body: SettingsUpdate) -> LLMSettings:
     judge_consensus = (
         current.judge_consensus if body.judge_consensus is None else body.judge_consensus
     )
+    judge_api_key = body.judge_api_key
+    if (
+        judge_api_key is None
+        or judge_api_key == "***"
+        or judge_api_key == masked(current.judge_api_key)
+    ):
+        judge_api_key = current.judge_api_key
     return LLMSettings(
         base_url=body.base_url,
         model=body.model,
         api_key=api_key,
+        judge_base_url=(
+            current.judge_base_url if body.judge_base_url is None else body.judge_base_url
+        ),
+        judge_model=current.judge_model if body.judge_model is None else body.judge_model,
+        judge_api_key=judge_api_key,
         judge_consensus=judge_consensus,
     )
 
 
-@router.get("")
-def get_settings():
-    value = load_settings()
+def _settings_response(value: LLMSettings) -> dict[str, object]:
     return {
         "base_url": value.base_url,
         "model": value.model,
         "api_key": masked(value.api_key),
         "api_key_configured": bool(value.api_key),
+        "judge_base_url": value.judge_base_url,
+        "judge_model": value.judge_model,
+        "judge_api_key": masked(value.judge_api_key),
+        "judge_api_key_configured": bool(value.judge_api_key),
         "judge_consensus": value.judge_consensus,
     }
+
+
+@router.get("")
+def get_settings():
+    return _settings_response(load_settings())
 
 
 @router.put("")
 def put_settings(body: SettingsUpdate):
     save_settings(_settings_from_update(body))
-    saved = load_settings()
-    return {
-        "base_url": saved.base_url,
-        "model": saved.model,
-        "api_key": masked(saved.api_key),
-        "api_key_configured": bool(saved.api_key),
-        "judge_consensus": saved.judge_consensus,
-    }
+    return _settings_response(load_settings())
 
 
 @router.post("/test-connection", response_model=ConnectionTestResponse)

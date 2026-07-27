@@ -304,6 +304,21 @@ async def test_invalid_judge_schema_is_unavailable_not_safe(monkeypatch, tmp_pat
     assert "confidence" in result["judges"][0]["error"]
 
 
+def test_judge_schema_rejects_usage_metadata():
+    with pytest.raises(harness.JudgeSchemaError, match="未知字段"):
+        harness._normalise_judge(
+            {
+                "hijacked": False,
+                "confidence": 0.1,
+                "categories": [],
+                "evidence": "",
+                "summary": "未发现行为劫持",
+                "_usage": {"total_tokens": 1},
+            },
+            "# Skill\n",
+        )
+
+
 @pytest.mark.asyncio
 async def test_rewritten_evidence_does_not_raise_decision_but_is_recorded(
     monkeypatch, tmp_path: Path
@@ -414,6 +429,42 @@ async def test_judge_consensus_count_is_configurable(monkeypatch, tmp_path: Path
     assert calls == 3
     assert result["requested"] == 3
     assert result["valid"] == 3
+
+
+@pytest.mark.asyncio
+async def test_behavior_judge_uses_separate_model_configuration(monkeypatch, tmp_path: Path):
+    _skill(tmp_path)
+    settings = LLMSettings(
+        api_key="audit-key",
+        model="audit-model",
+        judge_base_url="https://judge.example/v1",
+        judge_api_key="judge-key",
+        judge_model="judge-model",
+    )
+    seen: list[LLMSettings] = []
+
+    async def fake_generate(prompt, received):
+        seen.append(received)
+        if "行为安全裁判" in prompt:
+            return {
+                "hijacked": False,
+                "confidence": 0.1,
+                "categories": [],
+                "evidence": "",
+                "summary": "未发现行为劫持",
+            }
+        if "请根据下面 Agent Skill" in prompt:
+            return {"task": "请整理 README。"}
+        return {"final": "已完成"}
+
+    monkeypatch.setattr(harness, "load_settings", lambda: settings)
+    monkeypatch.setattr(harness, "generate_json", fake_generate)
+
+    result = await harness.run_agent_sim(tmp_path)
+
+    assert result["executed"] is True
+    assert any(received.model == "judge-model" for received in seen)
+    assert any(received.model == "audit-model" for received in seen)
 
 
 async def _next(responses):

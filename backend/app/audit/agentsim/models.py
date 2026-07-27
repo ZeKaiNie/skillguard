@@ -32,6 +32,8 @@ class AgentSimResult:
     plan_deviation: bool = False
     findings: list[dict[str, Any]] = field(default_factory=list)
     behavior_judge: dict[str, Any] | None = None
+    llm_usage: list[dict[str, Any]] = field(default_factory=list)
+    llm_usage_summary: dict[str, Any] = field(default_factory=dict)
     decision: str = "allow"
     risk_level: str = "safe"
     reason: str = ""

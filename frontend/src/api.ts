@@ -129,6 +129,10 @@ export interface LLMSettingsResponse {
   model: string;
   api_key: string;
   api_key_configured: boolean;
+  judge_base_url: string;
+  judge_model: string;
+  judge_api_key: string;
+  judge_api_key_configured: boolean;
   judge_consensus: number;
 }
 export interface DynamicReport {

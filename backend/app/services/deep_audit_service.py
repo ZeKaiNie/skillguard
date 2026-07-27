@@ -11,6 +11,7 @@ from ..audit.dynamic.models import DynamicAuditResult
 from ..audit.dynamic.pipeline import audit_dynamic
 from ..audit.dynamic.sandbox import is_docker_available
 from ..audit.skill_parser import extract_code_blocks, parse_skill_md
+from ..core.config import LLMSettings
 from .audit_service import audit_directory
 
 
@@ -86,13 +87,14 @@ def deep_audit_directory(
     root: Path,
     allow_unsafe_subprocess: bool = False,
     exclude_dirs: set[Path] | None = None,
+    settings: LLMSettings | None = None,
 ) -> dict:
     """执行深度审计；Docker 不可用时默认安全降级，不运行宿主机子进程。"""
     if exclude_dirs:
         report = audit_directory(root, exclude_dirs=exclude_dirs)
     else:
         report = audit_directory(root)
-    agent_sim = _run_agent_sim_sync(root)
+    agent_sim = _run_agent_sim_sync(root, settings)
     code_blocks, code_languages = _collect_code(root, exclude_dirs)
 
     if is_docker_available():
@@ -178,12 +180,12 @@ def deep_audit_directory(
     return report
 
 
-def _run_agent_sim_sync(root: Path) -> dict:
+def _run_agent_sim_sync(root: Path, settings: LLMSettings | None = None) -> dict:
     """在同步深度入口中运行异步 agent-sim，异常时安全降级。"""
     import asyncio
 
     try:
-        return asyncio.run(run_agent_sim(root))
+        return asyncio.run(run_agent_sim(root, settings))
     except Exception as exc:
         return {
             "executed": False,
