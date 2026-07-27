@@ -10,6 +10,37 @@ def test_default_llm_settings_use_deepseek_base_url():
     assert settings.model == "deepseek-v4-pro"
 
 
+def test_judge_settings_fall_back_to_audit_configuration():
+    settings = config.LLMSettings(
+        base_url="https://audit.example/v1",
+        api_key="audit-key",
+        model="audit-model",
+    )
+
+    judge = settings.for_judge()
+
+    assert judge.base_url == settings.base_url
+    assert judge.api_key == settings.api_key
+    assert judge.model == settings.model
+
+
+def test_judge_settings_override_audit_configuration():
+    settings = config.LLMSettings(
+        base_url="https://audit.example/v1",
+        api_key="audit-key",
+        model="audit-model",
+        judge_base_url="https://judge.example/v1",
+        judge_api_key="judge-key",
+        judge_model="judge-model",
+    )
+
+    judge = settings.for_judge()
+
+    assert judge.base_url == "https://judge.example/v1"
+    assert judge.api_key == "judge-key"
+    assert judge.model == "judge-model"
+
+
 def test_load_settings_missing_file_returns_defaults_and_logs(monkeypatch, caplog, tmp_path):
     path = tmp_path / "missing.json"
     monkeypatch.setattr(config, "CONFIG_FILE", path)

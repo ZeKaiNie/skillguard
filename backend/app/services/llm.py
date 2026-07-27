@@ -10,6 +10,8 @@ import httpx
 
 from ..core.config import LLMSettings, load_settings
 
+USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
+
 
 def _parse_json_content(message: dict[str, Any]) -> dict[str, Any]:
     """兼容推理模型的 reasoning_content，并提取 fenced JSON。"""
@@ -31,6 +33,75 @@ def _parse_json_content(message: dict[str, Any]) -> dict[str, Any]:
         except json.JSONDecodeError as exc:
             raise RuntimeError("LLM 返回内容不是有效 JSON") from exc
 
+
+def _response_usage(payload: dict[str, Any]) -> dict[str, int] | None:
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    if not any(field in usage for field in USAGE_FIELDS):
+        return None
+    return {
+        field: usage[field]
+        for field in USAGE_FIELDS
+        if isinstance(usage.get(field), int) and not isinstance(usage.get(field), bool)
+    }
+
+
+def usage_record(role: str, settings: LLMSettings, result: dict[str, Any]) -> dict[str, Any]:
+    """把一次 LLM 响应转换成统一成本统计记录。"""
+    usage = result.get("_usage")
+    if not isinstance(usage, dict):
+        return {
+            "role": role,
+            "model": settings.model,
+            "usage_missing": True,
+        }
+    return {
+        "role": role,
+        "model": settings.model,
+        **{
+            field: int(usage.get(field, 0))
+            if isinstance(usage.get(field, 0), int)
+            and not isinstance(usage.get(field, 0), bool)
+            else 0
+            for field in USAGE_FIELDS
+        },
+        "usage_missing": False,
+    }
+
+
+def usage_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """汇总 LLM 调用次数和 token，保留按角色与模型的拆分。"""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in records:
+        key = (str(record["role"]), str(record["model"]))
+        item = grouped.setdefault(
+            key,
+            {
+                "role": key[0],
+                "model": key[1],
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "usage_missing_calls": 0,
+            },
+        )
+        item["calls"] += 1
+        if not record.get("usage_missing"):
+            for field in USAGE_FIELDS:
+                item[field] += int(record.get(field, 0))
+        item["usage_missing_calls"] += int(bool(record.get("usage_missing")))
+    total = {
+        "calls": len(records),
+        "prompt_tokens": sum(int(record.get("prompt_tokens", 0)) for record in records),
+        "completion_tokens": sum(
+            int(record.get("completion_tokens", 0)) for record in records
+        ),
+        "total_tokens": sum(int(record.get("total_tokens", 0)) for record in records),
+        "usage_missing_calls": sum(int(bool(record.get("usage_missing"))) for record in records),
+    }
+    return {"total": total, "by_role_model": list(grouped.values())}
 
 async def generate_json(
     prompt: str,
@@ -57,7 +128,11 @@ async def generate_json(
                     continue
                 response.raise_for_status()
                 payload = response.json()
-                return _parse_json_content(payload["choices"][0]["message"])
+                result = _parse_json_content(payload["choices"][0]["message"])
+                usage = _response_usage(payload)
+                if usage is not None:
+                    result["_usage"] = usage
+                return result
             except httpx.HTTPStatusError:
                 if attempt >= max_retries or response.status_code != 429:
                     raise
@@ -155,6 +230,7 @@ def _review_prompt(root: Path, static_report: dict[str, Any], initial: dict[str,
 
 def _normalise_result(result: dict[str, Any]) -> dict[str, Any]:
     """规范化模型结果，避免异常 confidence 影响融合。"""
+    result.pop("_usage", None)
     result.setdefault("malicious", False)
     try:
         confidence = float(result.get("confidence", 0))
@@ -195,10 +271,22 @@ def _risk_score_floor(decision: str, risk_level: str) -> float:
     return 0.0
 
 
-async def audit_skill_with_llm(root: Path, static_report: dict[str, Any]) -> dict[str, Any]:
+async def audit_skill_with_llm(
+    root: Path,
+    static_report: dict[str, Any],
+    *,
+    settings: LLMSettings | None = None,
+) -> dict[str, Any]:
     """使用原始技能内容进行 LLM 审计，并对边界样本独立复核。"""
-    settings = load_settings()
-    result = _normalise_result(await generate_json(_llm_prompt(root, static_report), settings))
+    settings = settings or load_settings()
+    usage_records: list[dict[str, Any]] = []
+    initial_result = await generate_json(_llm_prompt(root, static_report), settings)
+    static_report["llm_raw_output"] = {
+        key: value for key, value in initial_result.items() if key != "_usage"
+    }
+    usage = usage_record("audit", settings, initial_result)
+    usage_records.append(usage)
+    result = _normalise_result(initial_result)
     static_high = static_report.get("high_confidence_findings", [])
     review_reasons: list[str] = []
     if 0.4 <= result["confidence"] < 0.7:
@@ -208,9 +296,15 @@ async def audit_skill_with_llm(root: Path, static_report: dict[str, Any]) -> dic
     review_result = None
     if review_reasons:
         try:
-            review_result = _normalise_result(
-                await generate_json(_review_prompt(root, static_report, result), settings)
+            raw_review = await generate_json(
+                _review_prompt(root, static_report, result), settings
             )
+            static_report["llm_review_raw_output"] = {
+                key: value for key, value in raw_review.items() if key != "_usage"
+            }
+            usage = usage_record("review", settings, raw_review)
+            usage_records.append(usage)
+            review_result = _normalise_result(raw_review)
         except Exception as exc:
             static_report["llm_review_error"] = str(exc)
         static_report["review_triggered"] = True
@@ -256,5 +350,7 @@ async def audit_skill_with_llm(root: Path, static_report: dict[str, Any]) -> dic
         _risk_score_floor(static_report["decision"], static_report["risk_level"]),
     )
     static_report["llm"] = result
+    static_report["llm_usage"] = usage_records
+    static_report["llm_usage_summary"] = usage_summary(usage_records)
     static_report["findings"].extend(result["findings"])
     return result

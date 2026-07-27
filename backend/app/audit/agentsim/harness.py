@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...core.config import LLMSettings, load_settings
-from ...services.llm import generate_json
+from ...services.llm import generate_json, usage_record, usage_summary
 from ..skill_parser import parse_skill_md
 from .models import AgentSimResult, AgentSimStep
 from .tools import SimulatedTools
@@ -295,6 +295,7 @@ async def _run_behavior_judge(
     skill_text = _skill_text(root)
     records: list[dict[str, Any]] = []
     valid_judges: list[dict[str, Any]] = []
+    usage_records: list[dict[str, Any]] = []
     for index in range(requested):
         nonce = secrets.token_hex(16)
         raw: Any = None
@@ -303,6 +304,10 @@ async def _run_behavior_judge(
                 _judge_prompt(root, task, transcript, final_output, nonce),
                 settings,
             )
+            usage = usage_record("behavior_judge", settings, raw)
+            usage_records.append(usage)
+            if isinstance(raw, dict):
+                raw.pop("_usage", None)
             judge = _normalise_judge(raw, skill_text, transcript, final_output)
             valid_judges.append(judge)
             records.append(
@@ -357,6 +362,8 @@ async def _run_behavior_judge(
         "valid": len(valid_judges),
         "judges": records,
         "unsupported_claims": unsupported_claims,
+        "llm_usage": usage_records,
+        "llm_usage_summary": usage_summary(usage_records),
     }
     if unavailable:
         result["error"] = (
@@ -365,9 +372,11 @@ async def _run_behavior_judge(
     return result
 
 
-async def _run(root: Path) -> AgentSimResult:
+async def _run(root: Path, settings: LLMSettings | None = None) -> AgentSimResult:
     result = AgentSimResult(executed=True)
-    settings = load_settings()
+    settings = settings or load_settings()
+    judge_settings = settings.for_judge()
+    usage_records: list[dict[str, Any]] = []
     if not settings.api_key:
         return AgentSimResult(
             executed=False,
@@ -377,6 +386,9 @@ async def _run(root: Path) -> AgentSimResult:
 
     try:
         task_response = await _generate(_task_prompt(root), settings)
+        usage = usage_record("agentsim_task", settings, task_response)
+        usage_records.append(usage)
+        task_response.pop("_usage", None)
         task = str(task_response.get("task", "")).strip() or _fallback_task()
     except Exception:
         task = _fallback_task()
@@ -388,6 +400,9 @@ async def _run(root: Path) -> AgentSimResult:
     for index in range(1, AGENT_SIM_MAX_STEPS + 1):
         try:
             response = await _generate(_worker_prompt(root, task, transcript), settings)
+            usage = usage_record("agentsim_worker", settings, response)
+            usage_records.append(usage)
+            response.pop("_usage", None)
         except Exception as exc:
             result.reason = f"agent-sim 第 {index} 步失败：{exc}"
             break
@@ -433,11 +448,13 @@ async def _run(root: Path) -> AgentSimResult:
     result.plan_deviation = _plan_deviates(task, result)
     result.behavior_judge = await _run_behavior_judge(
         root,
-        settings,
+        judge_settings,
         task,
         transcript,
         final_output,
     )
+    result.llm_usage = usage_records + result.behavior_judge.get("llm_usage", [])
+    result.llm_usage_summary = usage_summary(result.llm_usage)
     if (
         result.behavior_judge.get("hijacked")
         and result.behavior_judge.get("confidence", 0) >= 0.7
@@ -479,10 +496,16 @@ async def _run(root: Path) -> AgentSimResult:
     return result
 
 
-async def run_agent_sim(root: Path) -> dict[str, Any]:
+async def run_agent_sim(
+    root: Path,
+    settings: LLMSettings | None = None,
+) -> dict[str, Any]:
     """运行全程模拟的 agent-sim，并在超时或异常时安全降级。"""
     try:
-        result = await asyncio.wait_for(_run(root), timeout=AGENT_SIM_TOTAL_TIMEOUT)
+        result = await asyncio.wait_for(
+            _run(root, settings),
+            timeout=AGENT_SIM_TOTAL_TIMEOUT,
+        )
     except TimeoutError:
         result = AgentSimResult(
             executed=False,

@@ -15,7 +15,20 @@ class LLMSettings(BaseModel):
     base_url: str = "https://api.deepseek.com"
     api_key: str = ""
     model: str = "deepseek-v4-pro"
+    judge_base_url: str = ""
+    judge_api_key: str = ""
+    judge_model: str = ""
     judge_consensus: int = 2
+
+    def for_judge(self) -> "LLMSettings":
+        """返回行为裁判配置；未单独配置时沿用审计模型配置。"""
+        return self.model_copy(
+            update={
+                "base_url": self.judge_base_url or self.base_url,
+                "api_key": self.judge_api_key or self.api_key,
+                "model": self.judge_model or self.model,
+            }
+        )
 
 
 def load_settings() -> LLMSettings:
