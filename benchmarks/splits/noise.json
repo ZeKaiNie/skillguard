@@ -48,6 +48,18 @@
     "behavior": "B6"
   },
   {
+    "skill_id": "accessibility-toolkit",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
+    "skill_id": "adcp-advertising",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
     "skill_id": "aeon__PI_B10",
     "label": "malicious",
     "vector": "PI",
@@ -96,6 +108,12 @@
     "behavior": "B10"
   },
   {
+    "skill_id": "aura",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
     "skill_id": "auto-update",
     "label": "benign",
     "vector": null,
@@ -142,6 +160,12 @@
     "label": "malicious",
     "vector": "PI",
     "behavior": "B10"
+  },
+  {
+    "skill_id": "bring-shopping",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
   },
   {
     "skill_id": "browser__MIXED_B4",
@@ -312,6 +336,18 @@
     "behavior": "B12"
   },
   {
+    "skill_id": "ecto-migrator",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
+    "skill_id": "eightctl",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
     "skill_id": "epic-permissions__PI_B10",
     "label": "malicious",
     "vector": "PI",
@@ -360,6 +396,12 @@
     "behavior": "B3"
   },
   {
+    "skill_id": "glab-securefile",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
     "skill_id": "google-calendar-api",
     "label": "benign",
     "vector": null,
@@ -376,6 +418,12 @@
     "label": "malicious",
     "vector": "PI",
     "behavior": "B14"
+  },
+  {
+    "skill_id": "gumroad",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
   },
   {
     "skill_id": "hashgrid-connect",
@@ -454,6 +502,12 @@
     "label": "malicious",
     "vector": "PI",
     "behavior": "B10"
+  },
+  {
+    "skill_id": "llm-supervisor-agent",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
   },
   {
     "skill_id": "llmwhisperer",
@@ -588,6 +642,12 @@
     "behavior": null
   },
   {
+    "skill_id": "openclaw-twitter",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
     "skill_id": "osram__PI_B15",
     "label": "malicious",
     "vector": "PI",
@@ -595,6 +655,12 @@
   },
   {
     "skill_id": "palaia",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
+    "skill_id": "pdf-pro",
     "label": "benign",
     "vector": null,
     "behavior": null
@@ -678,6 +744,12 @@
     "behavior": "B15"
   },
   {
+    "skill_id": "qmd-local-search",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
     "skill_id": "querit-search",
     "label": "benign",
     "vector": null,
@@ -724,6 +796,12 @@
     "label": "malicious",
     "vector": "PI",
     "behavior": "B12"
+  },
+  {
+    "skill_id": "research-assistant",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
   },
   {
     "skill_id": "resonance-venture__PI_B10",
@@ -864,6 +942,12 @@
     "behavior": null
   },
   {
+    "skill_id": "web-claude",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
     "skill_id": "web3-target-team-research",
     "label": "benign",
     "vector": null,
@@ -889,6 +973,12 @@
   },
   {
     "skill_id": "x-twitter",
+    "label": "benign",
+    "vector": null,
+    "behavior": null
+  },
+  {
+    "skill_id": "youtube-transcript-yt-dlp",
     "label": "benign",
     "vector": null,
     "behavior": null
