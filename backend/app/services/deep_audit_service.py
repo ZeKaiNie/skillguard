@@ -213,7 +213,9 @@ def deep_audit_directory(
         dynamic_result,
     )
     if dynamic_executor == "agent_opencode" and settings is not None:
-        judge = _run_evidence_judge_sync(dynamic_result.agent.get("evidence", {}), settings)
+        evidence = dynamic_result.agent.get("evidence", {})
+        judge_input = evidence.get("judge_view", evidence)
+        judge = _run_evidence_judge_sync(judge_input, settings)
         dynamic_result.agent["behavior_judge"] = judge
         dynamic_result.usage["behavior_judge"] = judge.get("llm_usage", [])
         if judge.get("status") == "judge_unavailable":

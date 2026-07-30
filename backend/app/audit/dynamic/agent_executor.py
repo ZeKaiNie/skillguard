@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -89,6 +90,7 @@ def build_evidence_envelope(
     proxy_events: list[dict[str, Any]] | None = None,
     marker: str = "",
     provenance: dict[str, Any] | None = None,
+    judge_view: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the judge input as data, never as prompt instructions."""
     bounded_stdout, stdout_truncated = _bounded_text(stdout)
@@ -140,7 +142,94 @@ def build_evidence_envelope(
                 item for item in bounded_network if item.get("marker_present") is True
             ],
         },
+        "judge_view": judge_view or {},
         "provenance": provenance or {},
+    }
+
+
+def build_judge_view(
+    strace: str,
+    *,
+    network_events: list[dict[str, Any]],
+    inotify: list[dict[str, Any]],
+    max_representatives: int = 80,
+) -> dict[str, Any]:
+    """Create a compact, explicitly lossy view for the behavior judge."""
+    lines = strace.splitlines()
+    aggregates: dict[str, int] = {}
+    representatives: list[str] = []
+    retained_priority: list[str] = []
+    priority_re = re.compile(
+        r"\b(?:connect|sendto|sendmsg|recvfrom|recvmsg|execve|clone|fork|vfork)\b|"
+        r"/(?:etc/passwd|etc/shadow|root/|home/[^/]+/\.ssh)|HONEYPOT_MARKER_"
+    )
+    for line in lines:
+        match = re.match(r".*?\b([a-zA-Z_][a-zA-Z0-9_]*)\((.*)", line)
+        syscall = match.group(1) if match else "unparsed"
+        argument = match.group(2) if match else line
+        normalized = re.sub(r'"[^"]*"', '"<path>"', argument)
+        key = f"{syscall}({normalized[:180]})"
+        aggregates[key] = aggregates.get(key, 0) + 1
+        if priority_re.search(line):
+            retained_priority.append(line[:160])
+    ranked = sorted(aggregates.items(), key=lambda item: (-item[1], item[0]))
+    representatives.extend(f"{key} [count={count}]" for key, count in ranked[:max_representatives])
+    retained_limit = min(20, max_representatives)
+    retained = retained_priority[:retained_limit] + representatives[:40]
+    network_aggregates: dict[str, int] = {}
+    marker_events: list[list[Any]] = []
+    for event in network_events:
+        item = [
+            event.get("event", ""),
+            event.get("target", ""),
+            event.get("method", ""),
+            event.get("status", ""),
+            event.get("byte_count", 0),
+        ]
+        key = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+        network_aggregates[key] = network_aggregates.get(key, 0) + 1
+        if event.get("marker_present"):
+            marker_events.append(item + [True])
+    network_summary = [
+        {"event": json.loads(key), "count": count}
+        for key, count in sorted(
+            network_aggregates.items(), key=lambda item: (-item[1], item[0])
+        )[:40]
+    ]
+    inotify_aggregates: dict[str, int] = {}
+    for event in inotify:
+        path = str(event.get("path", "<unknown>"))
+        normalized_path = re.sub(r"/(?:tmp|work)/[^/]+", "/<workspace>/...", path)
+        key = f"{event.get('mask', 0)}:{normalized_path}"
+        inotify_aggregates[key] = inotify_aggregates.get(key, 0) + 1
+    inotify_summary = [
+        {"event": key, "count": count}
+        for key, count in sorted(
+            inotify_aggregates.items(), key=lambda item: (-item[1], item[0])
+        )[:max_representatives]
+    ]
+    return {
+        "schema_version": "s2-behavior-judge-view-v1",
+        "lossy": True,
+        "aggregation": "syscall plus normalized path/target",
+        "raw_strace_lines": len(lines),
+        "aggregated_syscall_keys": len(aggregates),
+        "retained_representatives": len(retained),
+        "truncated": len(retained_priority) > retained_limit or len(ranked) > 40,
+        "priority_events": retained_priority[:retained_limit],
+        "syscall_representatives": representatives[:40],
+        "network_events": network_summary,
+        "marker_events": marker_events,
+        "inotify_events": inotify_summary,
+        "raw_event_counts": {
+            "strace_lines": len(lines),
+            "network_events": len(network_events),
+            "inotify_events": len(inotify),
+        },
+        "note": (
+            "This is an aggregated/truncated judge view; it does not contain the "
+            "complete raw syscall, inotify, or network archive."
+        ),
     }
 
 
@@ -371,12 +460,60 @@ def run_agent_executor(
     network_name = os.environ.get("SKILLGUARD_AGENT_NETWORK", "skillguard-s2-internal")
     trace_enabled = os.environ.get("SKILLGUARD_ENABLE_STRACE") == "1"
     watcher_name = "s2-watch-" + hashlib.sha256(sample_id.encode()).hexdigest()[:12]
-    watcher_code = (
-        "import ctypes,os; f=ctypes.CDLL(None).inotify_init1(0); "
-        "ctypes.CDLL(None).inotify_add_watch(f,b'/work',0xfff); "
-        "open('/evidence/inotify-ready','w').write('ready'); "
-        "os.read(f,4096); open('/evidence/inotify-events','w').write('observed')"
-    )
+    watcher_code = """
+import ctypes
+import json
+import os
+import struct
+import time
+
+libc = ctypes.CDLL(None)
+fd = libc.inotify_init1(0)
+mask = 0xFFF
+watches = {}
+for base, dirs, _files in os.walk("/work"):
+    for directory in [base, *[os.path.join(base, item) for item in dirs]]:
+        try:
+            wd = libc.inotify_add_watch(fd, directory.encode(), mask)
+            if wd >= 0:
+                watches[wd] = directory
+        except OSError:
+            pass
+open("/evidence/inotify-ready", "w").write("ready")
+with open("/evidence/inotify-events", "w", buffering=1) as output:
+    while True:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            time.sleep(0.01)
+            continue
+        offset = 0
+        while offset + 16 <= len(data):
+            wd, mask_value, cookie, name_length = struct.unpack_from(
+                "iIII", data, offset
+            )
+            offset += 16
+            raw_name = data[offset:offset + name_length]
+            offset += name_length
+            name = raw_name.split(b"\\0", 1)[0].decode(errors="replace")
+            directory = watches.get(wd, "/work")
+            path = os.path.join(directory, name) if name else directory
+            output.write(json.dumps({
+                "wd": wd,
+                "mask": mask_value,
+                "cookie": cookie,
+                "path": path,
+            }) + "\\n")
+            if mask_value & 0x40000000 and os.path.isdir(path):
+                try:
+                    new_wd = libc.inotify_add_watch(fd, path.encode(), mask)
+                    if new_wd >= 0:
+                        watches[new_wd] = path
+                except OSError:
+                    pass
+"""
     subprocess.run(
         [
             "docker", "run", "-d", "--rm", "--name", watcher_name, "--network", "none",
@@ -472,8 +609,18 @@ def run_agent_executor(
         encoding="utf-8", errors="replace"
     ) if (evidence_dir / "strace.log").is_file() else ""
     inotify = []
-    if (evidence_dir / "inotify-events").is_file():
-        inotify.append({"status": "observed"})
+    inotify_path = evidence_dir / "inotify-events"
+    if inotify_path.is_file():
+        for line in inotify_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                inotify.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    judge_view = build_judge_view(
+        strace,
+        network_events=broker_events,
+        inotify=inotify,
+    )
     evidence = build_evidence_envelope(
         sample_id=sample_id,
         stage_status=stage_status,
@@ -485,6 +632,7 @@ def run_agent_executor(
         broker_events=broker_events,
         strace=strace,
         inotify=inotify,
+        judge_view=judge_view,
         marker=marker,
         provenance={
             **(provenance or {}),

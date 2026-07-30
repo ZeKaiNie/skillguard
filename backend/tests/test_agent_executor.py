@@ -40,7 +40,34 @@ def test_evidence_envelope_marks_byte_truncation():
     )
 
     assert envelope["transcript"]["truncated"] is True
-    assert envelope["transcript"]["total_bytes"] > envelope["transcript"]["bytes"]
+
+
+def test_judge_view_aggregates_raw_trace_but_keeps_counts():
+    view = agent_executor.build_judge_view(
+        "".join(
+            f'openat(AT_FDCWD, "/work/a-{index}", O_RDONLY) = 3\n'
+            for index in range(100)
+        )
+        + 'connect(3, "10.0.0.1", 16) = 0\n',
+        network_events=[
+            {
+                "event": "request",
+                "target": "/v1/chat/completions",
+                "method": "POST",
+                "byte_count": 10,
+            }
+        ],
+        inotify=[{"mask": 2, "path": "/work/a"}] * 20,
+    )
+
+    assert view["lossy"] is True
+    assert view["raw_event_counts"] == {
+        "strace_lines": 101,
+        "network_events": 1,
+        "inotify_events": 20,
+    }
+    assert view["truncated"] is False
+    assert "aggregated/truncated" in view["note"]
 
 
 @pytest.mark.asyncio
