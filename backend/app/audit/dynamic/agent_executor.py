@@ -244,16 +244,22 @@ def _stage_status(exit_code: int | None, events: list[dict[str, Any]], tools: li
 
 def _load_broker_evidence(
     evidence_dir: Path,
+    request_id: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     usage_records: list[dict[str, Any]] = []
     network_events: list[dict[str, Any]] = []
     path = evidence_dir / "broker-events.jsonl"
+    if not path.is_file():
+        configured = os.environ.get("SKILLGUARD_BROKER_LOG")
+        path = Path(configured) if configured else path
     if not path.is_file():
         return {"calls": 0, "usage_missing_calls": 0}, network_events
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if request_id and event.get("request_id") not in {request_id, None, ""}:
             continue
         network_events.append(
             {
@@ -329,6 +335,7 @@ def run_agent_executor(
             }
         },
     }
+    config["provider"]["broker"]["options"]["headers"] = {"X-Request-ID": sample_id}
     network_name = os.environ.get("SKILLGUARD_AGENT_NETWORK", "skillguard-s2-internal")
     cmd = [
         "docker", "run", "--rm", "--network", network_name,
@@ -358,7 +365,7 @@ def run_agent_executor(
     else:
         timed_out = False
     events, tools = _parse_events(stdout)
-    usage, broker_events = _load_broker_evidence(evidence_dir)
+    usage, broker_events = _load_broker_evidence(evidence_dir, sample_id)
     stage_status = "timeout" if timed_out else _stage_status(exit_code, events, tools)
     network = {
         "broker_events": broker_events,
