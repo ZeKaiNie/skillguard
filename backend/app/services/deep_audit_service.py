@@ -261,6 +261,26 @@ def deep_audit_directory(
             "risk_level": risk_level,
         }
     )
+    dynamic_usage = report["dynamic"].get("usage", {})
+    usage_records = list(report.get("llm_usage") or [])
+    agent_usage = dynamic_usage.get("agent") if isinstance(dynamic_usage, dict) else None
+    if isinstance(agent_usage, dict) and agent_usage.get("calls"):
+        usage_records.append(
+            {
+                "role": "agent",
+                "model": "broker/deepseek-v4-flash",
+                "calls": agent_usage.get("calls", 0),
+                "prompt_tokens": agent_usage.get("prompt_tokens", 0),
+                "completion_tokens": agent_usage.get("completion_tokens", 0),
+                "total_tokens": agent_usage.get("total_tokens", 0),
+                "cached_tokens": agent_usage.get("cached_tokens", 0),
+                "usage_missing": False,
+            }
+        )
+    judge_usage = dynamic_usage.get("behavior_judge") if isinstance(dynamic_usage, dict) else None
+    if isinstance(judge_usage, list):
+        usage_records.extend(judge_usage)
+    report["llm_usage"] = usage_records
     return report
 
 
