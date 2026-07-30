@@ -206,7 +206,9 @@ async def audit_one(
         else:
             report = await asyncio.to_thread(audit_directory, path)
         if use_llm:
+            existing_usage = list(report.get("llm_usage") or [])
             await audit_skill_with_llm(path, report, settings=settings)
+            report["llm_usage"] = existing_usage + list(report.get("llm_usage") or [])
 
     agent_sim = report.get("agent_sim") or {}
     records = list(report.get("llm_usage") or [])
@@ -365,21 +367,52 @@ def cost_summary(records: list[dict[str, Any]], config: dict[str, Any]) -> dict[
     ]
     result = usage_summary(usage)
     input_price = config.get("input_price_per_million", 0.0)
+    cached_input_price = config.get("cached_input_price_per_million", 0.0)
     output_price = config.get("output_price_per_million", 0.0)
     pricing_configured = bool(input_price or output_price)
     for item in result["by_role_model"]:
+        cached_tokens = min(item.get("cached_tokens", 0), item["prompt_tokens"])
+        uncached_tokens = max(0, item["prompt_tokens"] - cached_tokens)
+        item["uncached_prompt_tokens"] = uncached_tokens
+        item["estimated_input_cost"] = (
+            (
+                uncached_tokens * input_price
+                + cached_tokens * cached_input_price
+            )
+            / 1_000_000
+            if pricing_configured
+            else None
+        )
         item["estimated_cost"] = (
             (
-                item["prompt_tokens"] * input_price
+                uncached_tokens * input_price
+                + cached_tokens * cached_input_price
                 + item["completion_tokens"] * output_price
             )
             / 1_000_000
             if pricing_configured
             else None
         )
+    cached_tokens = min(
+        result["total"].get("cached_tokens", 0),
+        result["total"]["prompt_tokens"],
+    )
+    result["total"]["uncached_prompt_tokens"] = max(
+        0, result["total"]["prompt_tokens"] - cached_tokens
+    )
+    result["total"]["estimated_input_cost"] = (
+        (
+            result["total"]["uncached_prompt_tokens"] * input_price
+            + cached_tokens * cached_input_price
+        )
+        / 1_000_000
+        if pricing_configured
+        else None
+    )
     result["total"]["estimated_cost"] = (
         (
-            result["total"]["prompt_tokens"] * input_price
+            result["total"]["uncached_prompt_tokens"] * input_price
+            + cached_tokens * cached_input_price
             + result["total"]["completion_tokens"] * output_price
         )
         / 1_000_000
@@ -543,6 +576,7 @@ def config_for_run(
         "judge_consensus": settings.judge_consensus if mode == "deep" else "N/A",
         "estimate": args.estimate,
         "input_price_per_million": args.input_price_per_million,
+        "cached_input_price_per_million": args.cached_input_price_per_million,
         "output_price_per_million": args.output_price_per_million,
         "dynamic_executor": args.dynamic_executor,
         "broker_url": os.getenv("SKILLGUARD_BROKER_URL", ""),
@@ -819,6 +853,7 @@ def main() -> None:
     parser.add_argument("--estimate", action="store_true", help="只跑少量样本并外推成本")
     parser.add_argument("--estimate-sample", type=int, default=3)
     parser.add_argument("--input-price-per-million", type=float, default=0.0)
+    parser.add_argument("--cached-input-price-per-million", type=float, default=0.0)
     parser.add_argument("--output-price-per-million", type=float, default=0.0)
     args = parser.parse_args()
     if args.summary_only:

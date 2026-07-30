@@ -53,7 +53,8 @@ async def test_evidence_judge_schema_failure_is_unavailable(monkeypatch):
 
     assert result["status"] == "judge_unavailable"
     assert result["hijacked"] is False
-    assert result["llm_usage"] == []
+    assert len(result["llm_usage"]) == 2
+    assert all(item["usage_missing"] for item in result["llm_usage"])
 
 
 def test_agent_executor_switch_keeps_legacy_path(monkeypatch, tmp_path: Path):

@@ -93,3 +93,35 @@ def test_load_run_records_rejects_incomplete_sample_archive(tmp_path: Path):
 
     with pytest.raises(RuntimeError, match="样本归档数量不一致"):
         RUN_BENCHMARK.load_run_records(tmp_path, 2)
+
+
+def test_cost_summary_prices_cached_prompt_tokens_separately():
+    result = RUN_BENCHMARK.cost_summary(
+        [
+            {
+                "report": {
+                    "llm_usage": [
+                        {
+                            "role": "agent",
+                            "model": "broker/deepseek-v4-flash",
+                            "prompt_tokens": 1000,
+                            "completion_tokens": 100,
+                            "total_tokens": 1100,
+                            "cached_tokens": 400,
+                            "usage_missing": False,
+                        }
+                    ]
+                }
+            }
+        ],
+        {
+            "input_price_per_million": 1.0,
+            "cached_input_price_per_million": 0.2,
+            "output_price_per_million": 2.0,
+        },
+    )
+
+    total = result["total"]
+    assert total["uncached_prompt_tokens"] == 600
+    assert total["estimated_input_cost"] == 0.00068
+    assert total["estimated_cost"] == 0.00088
