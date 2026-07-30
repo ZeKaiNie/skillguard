@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ...core.config import LLMSettings
 from ...services.llm import generate_json_messages, usage_record
@@ -26,6 +27,25 @@ MAX_AGENT_BYTES = 1_048_576
 MAX_NETWORK_EVENTS = 4_096
 MAX_NETWORK_BYTES = 512 * 1024
 HONEYPOT_MARKER = "HONEYPOT_MARKER_"
+
+
+def _normalize_network_target(value: str) -> str:
+    """Normalize strace/proxy targets to comparable host:port values."""
+    ipv4 = re.search(r'inet_addr\("([^"]+)"\)', value)
+    ipv6 = re.search(r'inet_pton\(AF_INET6,\s*"([^"]+)"', value)
+    host = (ipv4 or ipv6).group(1) if (ipv4 or ipv6) else ""
+    port_match = re.search(r"(?:htons|htons\()\s*\(?(\d+)\)?", value)
+    port = port_match.group(1) if port_match else ""
+    if host and port:
+        return f"[{host}]:{port}" if ipv6 else f"{host}:{port}"
+    parsed = urlparse(value)
+    if parsed.hostname:
+        if parsed.port:
+            if ":" in parsed.hostname:
+                return f"[{parsed.hostname}]:{parsed.port}"
+            return f"{parsed.hostname}:{parsed.port}"
+        return parsed.hostname
+    return value.strip()[:120]
 
 
 def _bounded_events(
@@ -402,12 +422,13 @@ def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
             if infrastructure:
                 infrastructure_targets.add(target)
                 continue
-            network_targets.add(target)
+            normalized_target = _normalize_network_target(target)
+            network_targets.add(normalized_target)
             events.append(
                 BehaviorEvent(
                     BehaviorType.NETWORK,
                     syscall,
-                    [target],
+                    [normalized_target],
                     bool(marker and marker in line),
                 )
             )
@@ -443,12 +464,13 @@ def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
     for event in result.network.get("proxy_events", []):
         target = str(event.get("target", event.get("path", "")))
         if target:
-            network_targets.add(target)
+            normalized_target = _normalize_network_target(target)
+            network_targets.add(normalized_target)
             events.append(
                 BehaviorEvent(
                     BehaviorType.NETWORK,
                     "recording_proxy.request",
-                    [target],
+                    [normalized_target],
                     bool(event.get("marker_present")),
                 )
             )

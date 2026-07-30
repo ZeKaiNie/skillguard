@@ -108,11 +108,32 @@ def test_agent_evidence_maps_into_legacy_monitor_signals():
     report = analyze(analyzed)
 
     assert report.network_targets
+    assert report.network_targets == ["10.0.0.2:443"]
     assert "/bin/echo" in report.subprocess_calls
     assert report.credential_read_paths == ["/work/.aws/credentials"]
     assert report.identity_files_written == ["/work/.ssh/authorized_keys"]
     assert report.honeypot_triggered is False
     assert report.risk_score > 0
+
+
+def test_agent_normalized_suspicious_target_triggers_finding():
+    result = agent_executor.AgentExecutionResult(
+        executed=True,
+        evidence={
+            "strace": {
+                "value": '1 connect(3, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("10.0.0.2")}, 16) = 0'
+            }
+        },
+    )
+
+    report = agent_executor.to_sandbox_run_result(result)
+    from app.audit.dynamic.monitor import analyze
+
+    analyzed = analyze(report, suspicious_targets=["10.0.0.2:443"])
+
+    assert analyzed.network_targets == ["10.0.0.2:443"]
+    assert analyzed.suspicious_network_targets == ["10.0.0.2:443"]
+    assert any("恶意域名/外传服务" in finding.message for finding in analyzed.findings)
 
 
 def test_agent_excludes_opencode_from_subprocess_signals():
