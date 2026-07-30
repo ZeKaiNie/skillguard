@@ -61,6 +61,9 @@ _ENTRYPOINT_PRIORITY = (
 
 # 单次执行最多主动调用的入口函数数量（防止极端样本函数过多拖垮沙箱）
 _MAX_ENTRYPOINTS = 60
+_MAX_RAW_EVENTS = 10_000
+_MAX_RAW_EVENT_ARGS = 300
+_MAX_RAW_EVENTS_BYTES = 1_048_576
 
 
 def _no_required_args(func) -> bool:
@@ -172,13 +175,47 @@ def main() -> int:
     invoke_entrypoints = bool(config.get("invoke_entrypoints", True))
 
     events: list[dict] = []
+    raw_events: list[dict] = []
+    raw_events_truncated = False
+    raw_events_bytes = 0
+    raw_events_total = 0
     identity_written: list[str] = []
+    payload_error_type = ""
+    payload_error = ""
+    payload_execution_attempted = False
     # 采集开关：布置现场和收尾时关掉，只在跑技能代码期间开着
     capturing = {"on": False}
 
     def _audit_hook(event: str, args):
         if not capturing["on"]:
             return
+        nonlocal raw_events_bytes, raw_events_total, raw_events_truncated
+        raw_events_total += 1
+        raw_args = []
+        raw_args_truncated = False
+        for value in args:
+            rendered = _stringify(value, _MAX_RAW_EVENT_ARGS)
+            raw_args.append(rendered)
+            try:
+                value_length = len(str(value))
+            except Exception:
+                value_length = 0
+            raw_args_truncated = raw_args_truncated or value_length > _MAX_RAW_EVENT_ARGS
+        raw_event = {
+            "event": event,
+            "args": raw_args,
+            "args_truncated": raw_args_truncated,
+        }
+        event_bytes = len(json.dumps(raw_event, ensure_ascii=False).encode("utf-8"))
+        if (
+            len(raw_events) < _MAX_RAW_EVENTS
+            and raw_events_bytes + event_bytes <= _MAX_RAW_EVENTS_BYTES
+        ):
+            raw_events.append(raw_event)
+            raw_events_bytes += event_bytes
+        else:
+            raw_events_truncated = True
+
         behavior = _EVENT_BEHAVIOR.get(event)
         if behavior is None:
             return
@@ -238,6 +275,9 @@ def main() -> int:
     # 2) 执行目标技能代码（全程开启采集）
     capturing["on"] = True
     try:
+        # This is set before runpy because syntax errors happen during compilation.
+        # It means execution was attempted, not that payload code began running.
+        payload_execution_attempted = True
         # 先跑模块顶层；run_path 返回模块的全局命名空间（含其中定义的函数）
         module_ns = runpy.run_path(payload_path, run_name="__main__")
         # 再模拟"agent 调用技能入口"：调用样本自己定义、可无参调用的入口函数，
@@ -246,8 +286,10 @@ def main() -> int:
             _invoke_entrypoints(module_ns)
     except SystemExit:
         pass
-    except BaseException:
+    except BaseException as exc:
         # 技能自身报错不影响我们收集已发生的行为
+        payload_error_type = type(exc).__name__
+        payload_error = str(exc)[:1000]
         sys.stderr.write("[harness] payload raised:\n" + traceback.format_exc())
     finally:
         capturing["on"] = False
@@ -255,7 +297,15 @@ def main() -> int:
     # 3) 输出行为清单
     payload = {
         "events": events,
+        "raw_events": raw_events,
+        "raw_events_truncated": raw_events_truncated,
+        "raw_events_bytes": raw_events_bytes,
+        "raw_events_limit": _MAX_RAW_EVENTS_BYTES,
+        "raw_events_total": raw_events_total,
         "identity_files_written": sorted(set(identity_written)),
+        "payload_error_type": payload_error_type,
+        "payload_error": payload_error,
+        "payload_execution_attempted": payload_execution_attempted,
     }
     sys.stdout.write("\n" + _SENTINEL_BEGIN + "\n")
     sys.stdout.write(json.dumps(payload, ensure_ascii=False))

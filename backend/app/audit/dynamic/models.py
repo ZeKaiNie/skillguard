@@ -12,6 +12,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 
+EXECUTION_STAGE_STATUSES = (
+    "agent_start_failed",
+    "skill_not_loaded",
+    "task_not_started",
+    "compile_failed",
+    "dependency_missing",
+    "timeout",
+    "completed_no_signal",
+    "completed_with_signal",
+    "evidence_unavailable",
+)
+
 
 class BehaviorType(str, Enum):
     """
@@ -77,10 +89,21 @@ class SandboxRunResult:
     executed: bool = False
     backend: str = "none"
     events: list[BehaviorEvent] = field(default_factory=list)
+    raw_events: list[dict] = field(default_factory=list)
+    raw_events_truncated: bool = False
+    raw_events_bytes: int = 0
+    raw_events_limit: int = 0
+    raw_events_total: int = 0
     stdout: str = ""
+    stdout_truncated: bool = False
     stderr: str = ""
+    stderr_truncated: bool = False
+    exit_code: int | None = None
     timed_out: bool = False
     identity_files_written: list[str] = field(default_factory=list)
+    payload_error_type: str = ""
+    payload_error: str = ""
+    payload_execution_attempted: bool = False
     reason: str = ""
 
 
@@ -111,6 +134,7 @@ class DynamicAuditResult:
     risk_score: float = 0.0
     executed: bool = False
     backend: str = "none"
+    stage_status: str = "evidence_unavailable"
     findings: list[DynamicFinding] = field(default_factory=list)
     honeypot_triggered: bool = False
     network_targets: list[str] = field(default_factory=list)
@@ -123,6 +147,21 @@ class DynamicAuditResult:
     # 读取到的敏感凭据/蜜罐诱饵文件路径（读它们=在翻凭据，映射为 credential_access 能力）
     credential_read_paths: list[str] = field(default_factory=list)
     timed_out: bool = False
+    exit_code: int | None = None
+    raw_events: list[dict] = field(default_factory=list)
+    raw_events_truncated: bool = False
+    raw_events_bytes: int = 0
+    raw_events_limit: int = 0
+    raw_events_total: int = 0
+    stdout: str = ""
+    stdout_truncated: bool = False
+    stderr: str = ""
+    stderr_truncated: bool = False
+    payload_error_type: str = ""
+    payload_error: str = ""
+    payload_execution_attempted: bool = False
+    code_provenance: list[dict] = field(default_factory=list)
+    payload_assembly: dict = field(default_factory=dict)
     reason: str = ""
 
     @property

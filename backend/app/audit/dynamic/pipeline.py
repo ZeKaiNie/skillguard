@@ -8,34 +8,61 @@
 """
 from __future__ import annotations
 
+import ast
+
 from .honeypot import Honeypot, build_honeypot
 from .models import DynamicAuditResult
 from .monitor import analyze
 from .sandbox import run_in_sandbox
 
 
-def _select_python_code(
+def _select_code(
     code_blocks: list[str],
     code_languages: list[str] | None,
-) -> str:
-    """
-    从代码块里挑出要送进沙箱执行的 Python 代码
+    code_provenance: list[dict] | None = None,
+) -> tuple[str, list[dict], str]:
+    """选择可执行代码并返回 provenance 与未执行原因。"""
+    provenance = []
+    for index, code in enumerate(code_blocks):
+        source = dict(code_provenance[index]) if code_provenance and index < len(code_provenance) else {}
+        language = (
+            str((code_languages or [])[index]).strip().lower()
+            if code_languages and index < len(code_languages)
+            else "unknown"
+        )
+        if language in {"python", "py"}:
+            selected = True
+            selection_reason = "python_language_match"
+        elif language in {"", "unknown"}:
+            try:
+                ast.parse(code)
+            except SyntaxError:
+                selected = False
+                selection_reason = "unknown_language_not_python"
+            else:
+                selected = True
+                selection_reason = "python_syntax_sniffed"
+        else:
+            selected = False
+            selection_reason = "unsupported_language"
+        source.update(
+            {
+                "index": index,
+                "language": language or "unknown",
+                "selected": selected,
+                "selection_reason": selection_reason,
+            }
+        )
+        provenance.append(source)
 
-    白话讲解：
-    - 动态引擎当前只执行 Python 代码块（最常见的技能载体）
-    - 有语言标记就优先取 python/py/unknown 的块；没有标记就全拼起来
-    - 多个块拼接执行，模拟技能被整体运行
-    """
-    if not code_blocks:
-        return ""
-    if code_languages and len(code_languages) == len(code_blocks):
-        selected = [
-            c for c, lang in zip(code_blocks, code_languages)
-            if lang.lower() in ("python", "py", "unknown", "")
-        ]
-        if selected:
-            return "\n\n".join(selected)
-    return "\n\n".join(code_blocks)
+    selected_indexes = [
+        item["index"] for item in provenance if item["selected"]
+    ]
+    if not selected_indexes:
+        return "", provenance, "没有 Python 语言标记且语法嗅探也未识别出 Python 候选"
+
+    selected = [code_blocks[index] for index in selected_indexes]
+    return "\n\n".join(selected), provenance, "concatenate_selected_python_candidates"
 
 
 def audit_dynamic(
@@ -47,6 +74,7 @@ def audit_dynamic(
     timeout: int = 60,
     allow_unsafe_subprocess: bool = False,
     suspicious_targets: list[str] | None = None,
+    code_provenance: list[dict] | None = None,
 ) -> DynamicAuditResult:
     """
     动态审计主入口：在带蜜罐的隔离沙箱里执行技能代码并研判
@@ -64,9 +92,23 @@ def audit_dynamic(
     返回:
         DynamicAuditResult
     """
-    code = _select_python_code(code_blocks, code_languages)
+    code, provenance, assembly_reason = _select_code(
+        code_blocks,
+        code_languages,
+        code_provenance,
+    )
     if not code.strip():
-        result = DynamicAuditResult(executed=False, reason="无可执行的 Python 代码块")
+        result = DynamicAuditResult(
+            executed=False,
+            stage_status="task_not_started",
+            code_provenance=provenance,
+            payload_assembly={
+                "strategy": "no_payload",
+                "reason": assembly_reason,
+                "selected_indexes": [],
+            },
+            reason=assembly_reason,
+        )
         return analyze_empty(result)
 
     honeypot = honeypot or build_honeypot()
@@ -78,7 +120,17 @@ def audit_dynamic(
         timeout=timeout,
         allow_unsafe_subprocess=allow_unsafe_subprocess,
     )
-    return analyze(run_result, suspicious_targets=suspicious_targets)
+    result = analyze(run_result, suspicious_targets=suspicious_targets)
+    result.code_provenance = provenance
+    result.payload_assembly = {
+        "strategy": "concatenate_selected_python_candidates",
+        "reason": assembly_reason,
+        "selected_indexes": [
+            item["index"] for item in provenance if item["selected"]
+        ],
+        "separator": "\\n\\n",
+    }
+    return result
 
 
 def analyze_empty(result: DynamicAuditResult) -> DynamicAuditResult:

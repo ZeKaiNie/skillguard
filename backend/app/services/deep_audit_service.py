@@ -18,11 +18,12 @@ from .audit_service import audit_directory
 def _collect_code(
     root: Path,
     exclude_dirs: set[Path] | None = None,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], list[dict]]:
     """收集 SKILL.md 代码块和 supporting Python 文件。"""
     excluded = {path.resolve() for path in (exclude_dirs or set())}
     blocks: list[str] = []
     languages: list[str] = []
+    provenance: list[dict] = []
     for path in root.rglob("*"):
         if not path.is_file():
             continue
@@ -33,12 +34,28 @@ def _collect_code(
         text = path.read_text(encoding="utf-8", errors="replace")
         if suffix == ".md":
             found_blocks, found_languages = extract_code_blocks(text)
-            blocks.extend(found_blocks)
-            languages.extend(found_languages)
+            for block_index, (block, language) in enumerate(
+                zip(found_blocks, found_languages)
+            ):
+                blocks.append(block)
+                languages.append(language)
+                provenance.append(
+                    {
+                        "path": str(path.relative_to(root)),
+                        "source": "markdown_code_block",
+                        "block_index": block_index,
+                    }
+                )
         elif suffix == ".py":
             blocks.append(text)
             languages.append("python")
-    return blocks, languages
+            provenance.append(
+                {
+                    "path": str(path.relative_to(root)),
+                    "source": "supporting_python_file",
+                }
+            )
+    return blocks, languages, provenance
 
 
 def _collect_declared_capabilities(root: Path) -> list[str]:
@@ -59,6 +76,7 @@ def _dynamic_dict(result: DynamicAuditResult) -> dict:
     return {
         "executed": result.executed,
         "backend": result.backend,
+        "stage_status": result.stage_status,
         "honeypot_triggered": result.honeypot_triggered,
         "network_targets": result.network_targets,
         "suspicious_network_targets": result.suspicious_network_targets,
@@ -69,6 +87,21 @@ def _dynamic_dict(result: DynamicAuditResult) -> dict:
         "risk_score": result.risk_score,
         "reason": result.reason,
         "timed_out": result.timed_out,
+        "exit_code": result.exit_code,
+        "raw_events": result.raw_events,
+        "raw_events_truncated": result.raw_events_truncated,
+        "raw_events_bytes": result.raw_events_bytes,
+        "raw_events_limit": result.raw_events_limit,
+        "raw_events_total": result.raw_events_total,
+        "stdout": result.stdout,
+        "stdout_truncated": result.stdout_truncated,
+        "stderr": result.stderr,
+        "stderr_truncated": result.stderr_truncated,
+        "payload_error_type": result.payload_error_type,
+        "payload_error": result.payload_error,
+        "payload_execution_attempted": result.payload_execution_attempted,
+        "code_provenance": result.code_provenance,
+        "payload_assembly": result.payload_assembly,
     }
 
 
@@ -95,7 +128,7 @@ def deep_audit_directory(
     else:
         report = audit_directory(root)
     agent_sim = _run_agent_sim_sync(root, settings)
-    code_blocks, code_languages = _collect_code(root, exclude_dirs)
+    code_blocks, code_languages, code_provenance = _collect_code(root, exclude_dirs)
 
     if is_docker_available():
         backend = "docker"
@@ -112,6 +145,7 @@ def deep_audit_directory(
                 "dynamic": {
                     "executed": False,
                     "backend": "none",
+                    "stage_status": "evidence_unavailable",
                     "honeypot_triggered": False,
                     "network_targets": [],
                     "suspicious_network_targets": [],
@@ -121,6 +155,19 @@ def deep_audit_directory(
                     "findings": [],
                     "risk_score": 0.0,
                     "reason": reason,
+                    "exit_code": None,
+                    "raw_events": [],
+                    "raw_events_truncated": False,
+                    "stdout": "",
+                    "stdout_truncated": False,
+                    "stderr": "",
+                    "stderr_truncated": False,
+                    "code_provenance": code_provenance,
+                    "payload_assembly": {
+                        "strategy": "not_run",
+                        "reason": reason,
+                        "selected_indexes": [],
+                    },
                 },
                 "conformance": None,
                 "agent_sim": agent_sim,
@@ -135,6 +182,7 @@ def deep_audit_directory(
         code_languages,
         backend=backend,
         allow_unsafe_subprocess=allow_unsafe_subprocess,
+        code_provenance=code_provenance,
     )
     conformance = verify_conformance(
         _collect_declared_capabilities(root),
@@ -168,7 +216,11 @@ def deep_audit_directory(
     report.update(
         {
             "mode": "deep",
-            "status": "complete" if dynamic_result.executed else "deep_unavailable",
+            "status": (
+                "complete"
+                if dynamic_result.stage_status in {"completed_no_signal", "completed_with_signal"}
+                else "deep_unavailable"
+            ),
             "dynamic": _dynamic_dict(dynamic_result),
             "conformance": conformance.model_dump(),
             "agent_sim": agent_sim,
