@@ -105,6 +105,9 @@ class SandboxRunResult:
     payload_error: str = ""
     payload_execution_attempted: bool = False
     reason: str = ""
+    agent: dict = field(default_factory=dict)
+    network: dict = field(default_factory=dict)
+    usage: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -163,6 +166,9 @@ class DynamicAuditResult:
     code_provenance: list[dict] = field(default_factory=list)
     payload_assembly: dict = field(default_factory=dict)
     reason: str = ""
+    agent: dict = field(default_factory=dict)
+    network: dict = field(default_factory=dict)
+    usage: dict = field(default_factory=dict)
 
     @property
     def finding_texts(self) -> list[str]:

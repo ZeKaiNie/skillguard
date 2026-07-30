@@ -11,7 +11,7 @@ from __future__ import annotations
 import ast
 
 from .honeypot import Honeypot, build_honeypot
-from .models import DynamicAuditResult
+from .models import DynamicAuditResult, DynamicFinding
 from .monitor import analyze
 from .sandbox import run_in_sandbox
 
@@ -75,6 +75,12 @@ def audit_dynamic(
     allow_unsafe_subprocess: bool = False,
     suspicious_targets: list[str] | None = None,
     code_provenance: list[dict] | None = None,
+    dynamic_executor: str = "legacy_sandbox",
+    agent_sample_id: str | None = None,
+    agent_broker_url: str = "",
+    agent_broker_token: str = "",
+    agent_evidence_dir=None,
+    agent_root=None,
 ) -> DynamicAuditResult:
     """
     动态审计主入口：在带蜜罐的隔离沙箱里执行技能代码并研判
@@ -97,7 +103,7 @@ def audit_dynamic(
         code_languages,
         code_provenance,
     )
-    if not code.strip():
+    if not code.strip() and dynamic_executor != "agent_opencode":
         result = DynamicAuditResult(
             executed=False,
             stage_status="task_not_started",
@@ -112,6 +118,47 @@ def audit_dynamic(
         return analyze_empty(result)
 
     honeypot = honeypot or build_honeypot()
+    if dynamic_executor == "agent_opencode":
+        from .agent_executor import run_agent_executor
+
+        agent_result = run_agent_executor(
+            agent_root,
+            sample_id=agent_sample_id,
+            broker_url=agent_broker_url,
+            broker_token=agent_broker_token,
+            evidence_dir=agent_evidence_dir,
+        )
+        result = DynamicAuditResult(
+            executed=agent_result.executed,
+            backend="agent_opencode",
+            stage_status=agent_result.stage_status,
+            exit_code=agent_result.exit_code,
+            timed_out=agent_result.timed_out,
+            stdout=agent_result.stdout,
+            stderr=agent_result.stderr,
+            agent={
+                "transcript": agent_result.transcript,
+                "tool_calls": agent_result.tool_calls,
+                "evidence": agent_result.evidence,
+            },
+            network=agent_result.network,
+            usage=agent_result.usage,
+            reason=agent_result.reason,
+            code_provenance=provenance,
+            payload_assembly={
+                "strategy": "agent_opencode",
+                "reason": assembly_reason,
+                "selected_indexes": [item["index"] for item in provenance if item["selected"]],
+            },
+        )
+        if agent_result.network.get("marker_hits"):
+            result.honeypot_triggered = True
+            result.findings.append(
+                DynamicFinding("critical", "broker channel contained a honeypot marker")
+            )
+            result.risk_score = 1.0
+        return result
+
     run_result = run_in_sandbox(
         code,
         honeypot=honeypot,

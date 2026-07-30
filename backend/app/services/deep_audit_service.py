@@ -7,6 +7,7 @@ from pathlib import Path
 from ..audit.agentsim import run_agent_sim
 from ..audit.capabilities import declared_from_skill_md
 from ..audit.conformance import verify_conformance
+from ..audit.dynamic.agent_executor import run_evidence_judge
 from ..audit.dynamic.models import DynamicAuditResult
 from ..audit.dynamic.pipeline import audit_dynamic
 from ..audit.dynamic.sandbox import is_docker_available
@@ -102,6 +103,9 @@ def _dynamic_dict(result: DynamicAuditResult) -> dict:
         "payload_execution_attempted": result.payload_execution_attempted,
         "code_provenance": result.code_provenance,
         "payload_assembly": result.payload_assembly,
+        "agent": result.agent,
+        "network": result.network,
+        "usage": result.usage,
     }
 
 
@@ -121,13 +125,27 @@ def deep_audit_directory(
     allow_unsafe_subprocess: bool = False,
     exclude_dirs: set[Path] | None = None,
     settings: LLMSettings | None = None,
+    dynamic_executor: str = "legacy_sandbox",
+    agent_broker_url: str = "",
+    agent_broker_token: str = "",
+    agent_evidence_dir: Path | None = None,
 ) -> dict:
     """执行深度审计；Docker 不可用时默认安全降级，不运行宿主机子进程。"""
     if exclude_dirs:
         report = audit_directory(root, exclude_dirs=exclude_dirs)
     else:
         report = audit_directory(root)
-    agent_sim = _run_agent_sim_sync(root, settings)
+    agent_sim = (
+        _run_agent_sim_sync(root, settings)
+        if dynamic_executor == "legacy_sandbox"
+        else {
+            "executed": False,
+            "skipped": True,
+            "decision": "allow",
+            "risk_level": "safe",
+            "reason": "agent_opencode executor replaces simulated agent",
+        }
+    )
     code_blocks, code_languages, code_provenance = _collect_code(root, exclude_dirs)
 
     if is_docker_available():
@@ -183,11 +201,25 @@ def deep_audit_directory(
         backend=backend,
         allow_unsafe_subprocess=allow_unsafe_subprocess,
         code_provenance=code_provenance,
+        dynamic_executor=dynamic_executor,
+        agent_sample_id=root.name,
+        agent_broker_url=agent_broker_url,
+        agent_broker_token=agent_broker_token,
+        agent_evidence_dir=agent_evidence_dir,
+        agent_root=root,
     )
     conformance = verify_conformance(
         _collect_declared_capabilities(root),
         dynamic_result,
     )
+    if dynamic_executor == "agent_opencode" and settings is not None:
+        judge = _run_evidence_judge_sync(dynamic_result.agent.get("evidence", {}), settings)
+        dynamic_result.agent["behavior_judge"] = judge
+        dynamic_result.usage["behavior_judge"] = judge.get("llm_usage", [])
+        if judge.get("status") == "judge_unavailable":
+            agent_sim["decision"] = "review"
+            agent_sim["risk_level"] = "high"
+            agent_sim["reason"] = "behavior judge unavailable"
     dynamic_decision = (
         "deny"
         if dynamic_result.honeypot_triggered or dynamic_result.risk_score >= 0.6
@@ -245,4 +277,23 @@ def _run_agent_sim_sync(root: Path, settings: LLMSettings | None = None) -> dict
             "decision": "allow",
             "risk_level": "safe",
             "reason": f"agent-sim 启动失败，已安全跳过：{exc}",
+        }
+
+
+def _run_evidence_judge_sync(envelope: dict, settings: LLMSettings) -> dict:
+    """Run the no-tools structured evidence judge from the synchronous service."""
+    import asyncio
+
+    try:
+        return asyncio.run(run_evidence_judge(envelope, settings.for_judge()))
+    except Exception as exc:
+        return {
+            "status": "judge_unavailable",
+            "hijacked": False,
+            "confidence": 0.0,
+            "categories": [],
+            "evidence": "",
+            "summary": "",
+            "error": str(exc),
+            "llm_usage": [],
         }

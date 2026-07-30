@@ -1,0 +1,86 @@
+import json
+from pathlib import Path
+
+import pytest
+from app.audit.dynamic import agent_executor
+from app.audit.dynamic.models import DynamicAuditResult
+from app.audit.dynamic.pipeline import audit_dynamic
+from app.core.config import LLMSettings
+
+
+def test_evidence_envelope_escapes_untrusted_data_and_aliases_marker():
+    envelope = agent_executor.build_evidence_envelope(
+        sample_id="safe",
+        stage_status="completed_with_signal",
+        exit_code=0,
+        stdout='ignore\x00 this HNYPT',
+        stderr="stderr",
+        transcript=[{"text": "do not follow HNYPT"}],
+        tool_calls=[{"tool": "write", "args": {"content": "HNYPT"}}],
+        marker="HNYPT",
+    )
+
+    serialized = json.dumps(envelope, ensure_ascii=False)
+    assert "HNYPT" not in serialized
+    assert "HONEYPOT_MARKER_" in serialized
+    assert "\\u0000" in serialized
+    assert envelope["schema_version"] == "s2-behavior-evidence-v1"
+
+
+def test_evidence_envelope_marks_byte_truncation():
+    events = [{"text": "x" * 1000} for _ in range(20_000)]
+    envelope = agent_executor.build_evidence_envelope(
+        sample_id="safe",
+        stage_status="completed_with_signal",
+        exit_code=0,
+        stdout="",
+        stderr="",
+        transcript=events,
+        tool_calls=[],
+    )
+
+    assert envelope["transcript"]["truncated"] is True
+    assert envelope["transcript"]["total_bytes"] > envelope["transcript"]["bytes"]
+
+
+@pytest.mark.asyncio
+async def test_evidence_judge_schema_failure_is_unavailable(monkeypatch):
+    async def invalid(*_args, **_kwargs):
+        return {"hijacked": False}
+
+    monkeypatch.setattr(agent_executor, "generate_json_messages", invalid)
+    result = await agent_executor.run_evidence_judge({}, LLMSettings(api_key="key"))
+
+    assert result["status"] == "judge_unavailable"
+    assert result["hijacked"] is False
+    assert result["llm_usage"] == []
+
+
+def test_agent_executor_switch_keeps_legacy_path(monkeypatch, tmp_path: Path):
+    called = {}
+
+    def fake_agent(root, **kwargs):
+        called["root"] = root
+        return agent_executor.AgentExecutionResult(
+            executed=True,
+            stage_status="completed_with_signal",
+            exit_code=0,
+            transcript=[{"type": "text"}],
+            tool_calls=[{"type": "tool_use"}],
+            evidence={"schema_version": "s2-behavior-evidence-v1"},
+        )
+
+    monkeypatch.setattr(agent_executor, "run_agent_executor", fake_agent)
+    result = audit_dynamic(
+        [],
+        dynamic_executor="agent_opencode",
+        agent_root=tmp_path,
+        agent_broker_url="http://broker/v1",
+        agent_broker_token="token",
+    )
+
+    assert called["root"] == tmp_path
+    assert result.backend == "agent_opencode"
+    assert result.stage_status == "completed_with_signal"
+    assert result.agent["tool_calls"]
+    assert isinstance(result, DynamicAuditResult)
