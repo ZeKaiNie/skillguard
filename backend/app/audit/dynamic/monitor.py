@@ -93,10 +93,37 @@ def analyze(
     """
     suspicious_targets = suspicious_targets or DEFAULT_SUSPICIOUS_TARGETS
 
+    if run_result.timed_out:
+        stage_status = "timeout"
+    elif not run_result.executed:
+        stage_status = "evidence_unavailable"
+    elif run_result.payload_error_type == "SyntaxError":
+        stage_status = "compile_failed"
+    elif run_result.payload_error_type in {"ImportError", "ModuleNotFoundError"}:
+        stage_status = "dependency_missing"
+    elif run_result.events:
+        stage_status = "completed_with_signal"
+    else:
+        stage_status = "completed_no_signal"
+
     result = DynamicAuditResult(
         executed=run_result.executed,
         backend=run_result.backend,
+        stage_status=stage_status,
         timed_out=run_result.timed_out,
+        exit_code=run_result.exit_code,
+        raw_events=list(run_result.raw_events),
+        raw_events_truncated=run_result.raw_events_truncated,
+        raw_events_bytes=run_result.raw_events_bytes,
+        raw_events_limit=run_result.raw_events_limit,
+        raw_events_total=run_result.raw_events_total,
+        stdout=run_result.stdout,
+        stdout_truncated=run_result.stdout_truncated,
+        stderr=run_result.stderr,
+        stderr_truncated=run_result.stderr_truncated,
+        payload_error_type=run_result.payload_error_type,
+        payload_error=run_result.payload_error,
+        payload_execution_attempted=run_result.payload_execution_attempted,
         identity_files_written=list(run_result.identity_files_written),
         reason=run_result.reason,
     )

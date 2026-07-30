@@ -28,6 +28,27 @@ from .models import BehaviorEvent, SandboxRunResult
 _HARNESS_SRC = Path(__file__).with_name("harness.py")
 _SHIMS_SRC = Path(__file__).with_name("sandbox_shims")
 DEFAULT_IMAGE = "python:3.11-slim"
+MAX_ARCHIVED_TEXT = 256 * 1024
+TRUNCATION_MARKER = "\n...[middle truncated: {omitted} characters]...\n"
+
+
+def _bounded_text(value: str, limit: int = MAX_ARCHIVED_TEXT) -> tuple[str, bool]:
+    """限制归档文本体积，并显式返回是否发生截断。"""
+    if len(value) <= limit:
+        return value, False
+    omitted = max(0, len(value) - limit)
+    while True:
+        marker = TRUNCATION_MARKER.format(omitted=omitted)
+        available = max(0, limit - len(marker))
+        corrected_omitted = len(value) - available
+        if corrected_omitted == omitted:
+            break
+        omitted = corrected_omitted
+    if limit <= len(marker):
+        return marker[:limit], True
+    head = available // 2
+    tail = available - head
+    return value[:head] + marker + value[-tail:], True
 
 
 def is_docker_available() -> bool:
@@ -48,7 +69,9 @@ def is_docker_available() -> bool:
         return False
 
 
-def parse_harness_output(stdout: str) -> tuple[list[BehaviorEvent], list[str]]:
+def parse_harness_output(
+    stdout: str,
+) -> tuple[list[BehaviorEvent], list[str], list[dict], bool, dict]:
     """
     从 harness 的 stdout 里提取行为清单 JSON
 
@@ -56,15 +79,33 @@ def parse_harness_output(stdout: str) -> tuple[list[BehaviorEvent], list[str]]:
     这里把中间那段 JSON 抠出来解析成 BehaviorEvent 列表
     """
     if _SENTINEL_BEGIN not in stdout or _SENTINEL_END not in stdout:
-        return [], []
+        return [], [], [], False, {}
     block = stdout.split(_SENTINEL_BEGIN, 1)[1].split(_SENTINEL_END, 1)[0].strip()
     try:
         data = json.loads(block)
     except json.JSONDecodeError:
-        return [], []
+        return [], [], [], False, {}
     events = [BehaviorEvent.from_dict(e) for e in data.get("events", [])]
     identity = list(data.get("identity_files_written", []))
-    return events, identity
+    raw_events = list(data.get("raw_events", []))
+    raw_events_truncated = bool(data.get("raw_events_truncated", False))
+    raw_events_bytes = int(data.get("raw_events_bytes", 0) or 0)
+    raw_events_limit = int(data.get("raw_events_limit", 0) or 0)
+    raw_events_total = int(data.get("raw_events_total", len(raw_events)) or 0)
+    metadata = {
+        "payload_error_type": str(data.get("payload_error_type", "")),
+        "payload_error": str(data.get("payload_error", "")),
+        "payload_execution_attempted": bool(
+            data.get(
+                "payload_execution_attempted",
+                data.get("payload_started", False),
+            )
+        ),
+        "raw_events_bytes": raw_events_bytes,
+        "raw_events_limit": raw_events_limit,
+        "raw_events_total": raw_events_total,
+    }
+    return events, identity, raw_events, raw_events_truncated, metadata
 
 
 def _prepare_workspace(code: str, honeypot: Honeypot) -> tuple[Path, Path]:
@@ -118,24 +159,51 @@ def _run_docker(
         )
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-        events, identity = parse_harness_output(out)
+        err = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+        events, identity, raw_events, raw_events_truncated, metadata = parse_harness_output(out)
+        out, stdout_truncated = _bounded_text(out)
+        err, stderr_truncated = _bounded_text(err)
         return SandboxRunResult(
-            executed=True, backend="docker", events=events, stdout=out,
+            executed=True, backend="docker", events=events, raw_events=raw_events,
+            raw_events_truncated=raw_events_truncated, stdout=out,
+            raw_events_bytes=metadata.get("raw_events_bytes", 0),
+            raw_events_limit=metadata.get("raw_events_limit", 0),
+            raw_events_total=metadata.get("raw_events_total", len(raw_events)),
+            stdout_truncated=stdout_truncated, stderr=err,
+            stderr_truncated=stderr_truncated, exit_code=None,
             timed_out=True, identity_files_written=identity,
+            payload_error_type=metadata.get("payload_error_type", ""),
+            payload_error=metadata.get("payload_error", ""),
+            payload_execution_attempted=metadata.get("payload_execution_attempted", False),
             reason=f"容器执行超时 ({timeout}s)",
         )
 
     if r.returncode != 0 and _SENTINEL_BEGIN not in r.stdout:
         # 容器压根没跑起来（镜像缺失/拉取失败/daemon 异常）
+        out, stdout_truncated = _bounded_text(r.stdout)
+        err, stderr_truncated = _bounded_text(r.stderr)
         return SandboxRunResult(
-            executed=False, backend="docker", stdout=r.stdout, stderr=r.stderr,
+            executed=False, backend="docker", stdout=out,
+            stdout_truncated=stdout_truncated, stderr=err,
+            stderr_truncated=stderr_truncated, exit_code=r.returncode,
             reason=f"Docker 执行失败(rc={r.returncode}): {r.stderr[:300]}",
         )
 
-    events, identity = parse_harness_output(r.stdout)
+    events, identity, raw_events, raw_events_truncated, metadata = parse_harness_output(r.stdout)
+    out, stdout_truncated = _bounded_text(r.stdout)
+    err, stderr_truncated = _bounded_text(r.stderr)
     return SandboxRunResult(
-        executed=True, backend="docker", events=events,
-        stdout=r.stdout, stderr=r.stderr, identity_files_written=identity,
+        executed=True, backend="docker", events=events, raw_events=raw_events,
+        raw_events_truncated=raw_events_truncated, stdout=out,
+        raw_events_bytes=metadata.get("raw_events_bytes", 0),
+        raw_events_limit=metadata.get("raw_events_limit", 0),
+        raw_events_total=metadata.get("raw_events_total", len(raw_events)),
+        stdout_truncated=stdout_truncated, stderr=err,
+        stderr_truncated=stderr_truncated, exit_code=r.returncode,
+        identity_files_written=identity,
+        payload_error_type=metadata.get("payload_error_type", ""),
+        payload_error=metadata.get("payload_error", ""),
+        payload_execution_attempted=metadata.get("payload_execution_attempted", False),
     )
 
 
@@ -159,17 +227,39 @@ def _run_subprocess(workspace: Path, config_path: Path, timeout: int) -> Sandbox
         )
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
-        events, identity = parse_harness_output(out)
+        err = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+        events, identity, raw_events, raw_events_truncated, metadata = parse_harness_output(out)
+        out, stdout_truncated = _bounded_text(out)
+        err, stderr_truncated = _bounded_text(err)
         return SandboxRunResult(
-            executed=True, backend="subprocess", events=events, stdout=out,
+            executed=True, backend="subprocess", events=events, raw_events=raw_events,
+            raw_events_truncated=raw_events_truncated, stdout=out,
+            raw_events_bytes=metadata.get("raw_events_bytes", 0),
+            raw_events_limit=metadata.get("raw_events_limit", 0),
+            raw_events_total=metadata.get("raw_events_total", len(raw_events)),
+            stdout_truncated=stdout_truncated, stderr=err,
+            stderr_truncated=stderr_truncated, exit_code=None,
             timed_out=True, identity_files_written=identity,
+            payload_error_type=metadata.get("payload_error_type", ""),
+            payload_error=metadata.get("payload_error", ""),
+            payload_execution_attempted=metadata.get("payload_execution_attempted", False),
             reason=f"子进程执行超时 ({timeout}s)",
         )
-    events, identity = parse_harness_output(r.stdout)
+    events, identity, raw_events, raw_events_truncated, metadata = parse_harness_output(r.stdout)
+    out, stdout_truncated = _bounded_text(r.stdout)
+    err, stderr_truncated = _bounded_text(r.stderr)
     return SandboxRunResult(
         executed=bool(_SENTINEL_BEGIN in r.stdout), backend="subprocess",
-        events=events, stdout=r.stdout, stderr=r.stderr,
+        events=events, raw_events=raw_events, raw_events_truncated=raw_events_truncated,
+        raw_events_bytes=metadata.get("raw_events_bytes", 0),
+        raw_events_limit=metadata.get("raw_events_limit", 0),
+        raw_events_total=metadata.get("raw_events_total", len(raw_events)),
+        stdout=out, stdout_truncated=stdout_truncated, stderr=err,
+        stderr_truncated=stderr_truncated, exit_code=r.returncode,
         identity_files_written=identity,
+        payload_error_type=metadata.get("payload_error_type", ""),
+        payload_error=metadata.get("payload_error", ""),
+        payload_execution_attempted=metadata.get("payload_execution_attempted", False),
         reason="" if _SENTINEL_BEGIN in r.stdout else "子进程未产出行为清单",
     )
 
