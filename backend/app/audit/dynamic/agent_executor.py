@@ -350,6 +350,7 @@ def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
     events: list[BehaviorEvent] = []
     identity: set[str] = set()
     network_targets: set[str] = set()
+    infrastructure_targets: set[str] = set()
     credential_paths: set[str] = set()
     sensitive_hints = tuple(SENSITIVE_PATH_HINTS)
     identity_hints = (
@@ -363,16 +364,43 @@ def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
     )
     syscall_re = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\((.*)")
     path_re = re.compile(r'"([^"]+)"')
+    pid_re = re.compile(r"^\s*(\d+)\s+")
+    infrastructure_pids: set[str] = set()
+    for line in strace.splitlines():
+        match = syscall_re.search(line)
+        pid_match = pid_re.match(line)
+        if not match or not pid_match or match.group(1) != "connect":
+            continue
+        target = match.group(2)
+        if (
+            "sin_port=htons(53)" in target
+            or "sin_port=htons(8081)" in target
+            or "127.0.0.11" in target
+        ):
+            infrastructure_pids.add(pid_match.group(1))
     for line in strace.splitlines():
         match = syscall_re.search(line)
         if not match:
             continue
         syscall, args = match.groups()
+        pid_match = pid_re.match(line)
+        if pid_match and pid_match.group(1) in infrastructure_pids:
+            if syscall in {"connect", "sendto", "sendmsg"}:
+                infrastructure_targets.add(args[:240])
+            continue
         paths = path_re.findall(args)
         successful = not re.search(r"=\s*-1\b", line)
         if syscall in {"connect", "sendto", "sendmsg"}:
             target = args[:240]
             if "AF_NETLINK" in target or "AF_UNIX" in target:
+                continue
+            infrastructure = (
+                "sin_port=htons(53)" in target
+                or "sin_port=htons(8081)" in target
+                or "127.0.0.11" in target
+            )
+            if infrastructure:
+                infrastructure_targets.add(target)
                 continue
             network_targets.add(target)
             events.append(
@@ -411,12 +439,16 @@ def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
     for event in broker_events:
         target = str(event.get("target", ""))
         if target:
-            network_targets.add(f"broker:{target}")
+            infrastructure_targets.add(f"broker:{target}")
+    for event in result.network.get("proxy_events", []):
+        target = str(event.get("target", event.get("path", "")))
+        if target:
+            network_targets.add(target)
             events.append(
                 BehaviorEvent(
                     BehaviorType.NETWORK,
-                    "broker.request",
-                    [f"broker:{target}"],
+                    "recording_proxy.request",
+                    [target],
                     bool(event.get("marker_present")),
                 )
             )
@@ -428,6 +460,8 @@ def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
         if any(hint in path for hint in sensitive_hints):
             credential_paths.add(path)
     raw_events = [{"source": "strace", "value": line} for line in strace.splitlines()]
+    result.network["infrastructure_targets"] = sorted(infrastructure_targets)
+    result.network["sample_network_targets"] = sorted(network_targets)
     return SandboxRunResult(
         executed=result.executed,
         backend="agent_opencode",
