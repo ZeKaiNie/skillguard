@@ -142,7 +142,7 @@ def audit_dynamic(
                 "evidence": agent_result.evidence,
             },
             network=agent_result.network,
-            usage=agent_result.usage,
+            usage={"agent": agent_result.usage},
             reason=agent_result.reason,
             code_provenance=provenance,
             payload_assembly={
