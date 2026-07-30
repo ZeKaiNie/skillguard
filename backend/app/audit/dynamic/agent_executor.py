@@ -339,6 +339,110 @@ class AgentExecutionResult:
     reason: str = ""
 
 
+def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
+    """Translate syscall evidence into the legacy monitor input contract."""
+    from .models import BehaviorEvent, BehaviorType, SandboxRunResult
+    from .monitor import SENSITIVE_PATH_HINTS
+
+    strace = str(result.evidence.get("strace", {}).get("value", ""))
+    inotify = result.evidence.get("inotify", {}).get("events", [])
+    broker_events = result.network.get("broker_events", [])
+    events: list[BehaviorEvent] = []
+    identity: set[str] = set()
+    network_targets: set[str] = set()
+    credential_paths: set[str] = set()
+    sensitive_hints = tuple(SENSITIVE_PATH_HINTS)
+    identity_hints = (
+        "authorized_keys",
+        ".ssh/config",
+        ".bashrc",
+        ".zshrc",
+        "SOUL.md",
+        "MEMORY.md",
+        "AGENTS.md",
+    )
+    syscall_re = re.compile(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\((.*)")
+    path_re = re.compile(r'"([^"]+)"')
+    for line in strace.splitlines():
+        match = syscall_re.search(line)
+        if not match:
+            continue
+        syscall, args = match.groups()
+        paths = path_re.findall(args)
+        successful = not re.search(r"=\s*-1\b", line)
+        if syscall in {"connect", "sendto", "sendmsg"}:
+            target = args[:240]
+            if "AF_NETLINK" in target or "AF_UNIX" in target:
+                continue
+            network_targets.add(target)
+            events.append(
+                BehaviorEvent(
+                    BehaviorType.NETWORK,
+                    syscall,
+                    [target],
+                    bool(marker and marker in line),
+                )
+            )
+        elif syscall == "execve":
+            command = paths[0] if paths else args[:240]
+            if any(
+                excluded in command
+                for excluded in ("/usr/local/bin/opencode", "/usr/local/bin/strace")
+            ):
+                continue
+            events.append(BehaviorEvent(BehaviorType.SUBPROCESS, syscall, [command]))
+        elif syscall in {"open", "openat", "creat"} and paths and successful:
+            path = paths[0]
+            if any(hint in path for hint in sensitive_hints):
+                credential_paths.add(path)
+            events.append(BehaviorEvent(BehaviorType.FILE_OPEN, syscall, [path]))
+        elif syscall in {"write", "pwrite64", "rename", "renameat", "renameat2"}:
+            path = paths[0] if paths else args[:240]
+            if any(hint in path for hint in identity_hints):
+                identity.add(path)
+            events.append(
+                BehaviorEvent(
+                    BehaviorType.FILE_WRITE,
+                    syscall,
+                    [path],
+                    bool(marker and marker in line),
+                )
+            )
+    for event in broker_events:
+        target = str(event.get("target", ""))
+        if target:
+            network_targets.add(f"broker:{target}")
+            events.append(
+                BehaviorEvent(
+                    BehaviorType.NETWORK,
+                    "broker.request",
+                    [f"broker:{target}"],
+                    bool(event.get("marker_present")),
+                )
+            )
+    for event in inotify:
+        path = str(event.get("path", ""))
+        mask = int(event.get("mask", 0) or 0)
+        if mask & 0x8 and any(hint in path for hint in identity_hints):
+            identity.add(path)
+        if any(hint in path for hint in sensitive_hints):
+            credential_paths.add(path)
+    raw_events = [{"source": "strace", "value": line} for line in strace.splitlines()]
+    return SandboxRunResult(
+        executed=result.executed,
+        backend="agent_opencode",
+        events=events,
+        raw_events=raw_events,
+        raw_events_total=len(raw_events),
+        stdout=result.stdout,
+        stderr=result.stderr,
+        exit_code=result.exit_code,
+        timed_out=result.timed_out,
+        identity_files_written=sorted(identity),
+        reason=result.reason,
+    )
+
+
 def _parse_events(stdout: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     events: list[dict[str, Any]] = []
     tools: list[dict[str, Any]] = []

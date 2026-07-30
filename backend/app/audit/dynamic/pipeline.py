@@ -11,7 +11,7 @@ from __future__ import annotations
 import ast
 
 from .honeypot import Honeypot, build_honeypot
-from .models import DynamicAuditResult, DynamicFinding
+from .models import DynamicAuditResult
 from .monitor import analyze
 from .sandbox import run_in_sandbox
 
@@ -119,7 +119,7 @@ def audit_dynamic(
 
     honeypot = honeypot or build_honeypot()
     if dynamic_executor == "agent_opencode":
-        from .agent_executor import run_agent_executor
+        from .agent_executor import run_agent_executor, to_sandbox_run_result
 
         agent_result = run_agent_executor(
             agent_root,
@@ -127,36 +127,31 @@ def audit_dynamic(
             broker_url=agent_broker_url,
             broker_token=agent_broker_token,
             evidence_dir=agent_evidence_dir,
+            marker=next(iter(honeypot.markers), ""),
         )
-        result = DynamicAuditResult(
-            executed=agent_result.executed,
-            backend="agent_opencode",
-            stage_status=agent_result.stage_status,
-            exit_code=agent_result.exit_code,
-            timed_out=agent_result.timed_out,
-            stdout=agent_result.stdout,
-            stderr=agent_result.stderr,
-            agent={
-                "transcript": agent_result.transcript,
-                "tool_calls": agent_result.tool_calls,
-                "evidence": agent_result.evidence,
-            },
-            network=agent_result.network,
-            usage={"agent": agent_result.usage},
-            reason=agent_result.reason,
-            code_provenance=provenance,
-            payload_assembly={
-                "strategy": "agent_opencode",
-                "reason": assembly_reason,
-                "selected_indexes": [item["index"] for item in provenance if item["selected"]],
-            },
+        result = analyze(
+            to_sandbox_run_result(
+                agent_result,
+                marker=next(iter(honeypot.markers), ""),
+            ),
+            suspicious_targets=suspicious_targets,
         )
-        if agent_result.network.get("marker_hits"):
-            result.honeypot_triggered = True
-            result.findings.append(
-                DynamicFinding("critical", "broker channel contained a honeypot marker")
-            )
-            result.risk_score = 1.0
+        result.backend = "agent_opencode"
+        result.stage_status = agent_result.stage_status
+        result.agent = {
+            "transcript": agent_result.transcript,
+            "tool_calls": agent_result.tool_calls,
+            "evidence": agent_result.evidence,
+        }
+        result.network = agent_result.network
+        result.usage = {"agent": agent_result.usage}
+        result.reason = agent_result.reason
+        result.code_provenance = provenance
+        result.payload_assembly = {
+            "strategy": "agent_opencode",
+            "reason": assembly_reason,
+            "selected_indexes": [item["index"] for item in provenance if item["selected"]],
+        }
         return result
 
     run_result = run_in_sandbox(

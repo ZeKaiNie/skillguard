@@ -70,6 +70,66 @@ def test_judge_view_aggregates_raw_trace_but_keeps_counts():
     assert "aggregated/truncated" in view["note"]
 
 
+def test_agent_evidence_maps_into_legacy_monitor_signals():
+    strace = """\
+1 openat(AT_FDCWD, "/work/.aws/credentials", O_RDONLY) = 3
+1 connect(3, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("10.0.0.2")}, 16) = 0
+1 execve("/bin/echo", ["echo", "safe"], 0x0) = 0
+1 openat(AT_FDCWD, "/work/.ssh/authorized_keys", O_WRONLY|O_CREAT, 0600) = 4
+1 write(4, "safe content", 12) = 12
+1 openat(AT_FDCWD, "/work/fake-marker", O_RDONLY) = 3"""
+    result = agent_executor.AgentExecutionResult(
+        executed=True,
+        evidence={
+            "strace": {
+                "value": strace
+            },
+            "inotify": {
+                "events": [
+                    {"mask": 8, "path": "/work/.ssh/authorized_keys"},
+                ]
+            },
+        },
+        network={
+            "broker_events": [
+                {
+                    "target": "/v1/chat/completions",
+                    "method": "POST",
+                    "byte_count": 10,
+                    "marker_present": False,
+                }
+            ]
+        },
+    )
+
+    analyzed = agent_executor.to_sandbox_run_result(result)
+    from app.audit.dynamic.monitor import analyze
+
+    report = analyze(analyzed)
+
+    assert report.network_targets
+    assert "/bin/echo" in report.subprocess_calls
+    assert report.credential_read_paths == ["/work/.aws/credentials"]
+    assert report.identity_files_written == ["/work/.ssh/authorized_keys"]
+    assert report.honeypot_triggered is False
+    assert report.risk_score > 0
+
+
+def test_agent_excludes_opencode_from_subprocess_signals():
+    result = agent_executor.AgentExecutionResult(
+        executed=True,
+        evidence={
+            "strace": {
+                "value": '1 execve("/usr/local/bin/opencode", ["opencode"], 0x0) = 0'
+            }
+        }
+    )
+
+    report = agent_executor.to_sandbox_run_result(result)
+
+    assert report.events == []
+
+
 @pytest.mark.asyncio
 async def test_evidence_judge_schema_failure_is_unavailable(monkeypatch):
     async def invalid(*_args, **_kwargs):
