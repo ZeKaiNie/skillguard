@@ -93,6 +93,24 @@ def test_validate_agent_provenance_fails_closed_without_strace(monkeypatch):
         run_benchmark.validate_agent_provenance(Namespace(preflight_receipt=None))
 
 
+def test_validate_agent_provenance_rejects_broker_limit_mismatch(monkeypatch):
+    monkeypatch.setenv("SKILLGUARD_ENABLE_STRACE", "1")
+    monkeypatch.setenv("SKILLGUARD_AGENT_RUNTIME_VERSION", "runtime")
+    monkeypatch.setenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", "image")
+    monkeypatch.setenv("SKILLGUARD_BROKER_CONFIG_HASH", "config")
+    monkeypatch.setenv("SKILLGUARD_BROKER_LIMITS_HASH", "wrong")
+    args = Namespace(
+        preflight_receipt=None,
+        max_requests_per_sample=64,
+        max_input_tokens_per_sample=200000,
+        max_output_tokens_per_sample=50000,
+        max_body_bytes_per_sample=4 * 1024 * 1024,
+        max_wall_seconds_per_sample=900.0,
+    )
+    with pytest.raises(RuntimeError, match="broker limits hash"):
+        run_benchmark.validate_agent_provenance(args)
+
+
 def test_broker_budget_rejects_body_and_request_limits(monkeypatch):
     monkeypatch.setenv("S2_BROKER_TOKEN", "token")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "not-used")
@@ -106,6 +124,13 @@ def test_broker_budget_rejects_body_and_request_limits(monkeypatch):
     assert broker.budget_reason("sample", budget, broker.MAX_BODY_BYTES + 1) == (
         "request_body_limit_exceeded"
     )
+    assert budget.max_requests == broker.MAX_REQUESTS
+    assert budget.max_body_bytes == broker.MAX_BODY_BYTES
     budget.requests = broker.MAX_REQUESTS
     assert broker.budget_reason("sample", budget, 1) == "request_count_limit_exceeded"
     assert broker.budget_reason("", broker.SampleBudget(0), 1) == "sample_id_required"
+
+
+def test_broker_limits_have_no_request_header_override():
+    source = (_RUN_BENCHMARK.parent / "s2_model_broker.py").read_text(encoding="utf-8")
+    assert "X-S2-MAX-" not in source

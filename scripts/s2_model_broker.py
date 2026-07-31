@@ -26,6 +26,21 @@ MAX_INPUT_TOKENS = int(os.environ.get("S2_MAX_INPUT_TOKENS_PER_SAMPLE", "200000"
 MAX_OUTPUT_TOKENS = int(os.environ.get("S2_MAX_OUTPUT_TOKENS_PER_SAMPLE", "50000"))
 MAX_BODY_BYTES = int(os.environ.get("S2_MAX_REQUEST_BYTES_PER_SAMPLE", str(4 * 1024 * 1024)))
 MAX_WALL_SECONDS = float(os.environ.get("S2_MAX_WALL_SECONDS_PER_SAMPLE", "900"))
+_limits_payload = json.dumps(
+    {
+        "max_body_bytes": MAX_BODY_BYTES,
+        "max_input_tokens": MAX_INPUT_TOKENS,
+        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_requests": MAX_REQUESTS,
+        "max_wall_seconds": MAX_WALL_SECONDS,
+    },
+    sort_keys=True,
+    separators=(",", ":"),
+)
+LIMITS_HASH = hashlib.sha256(_limits_payload.encode()).hexdigest()
+configured_limits_hash = os.environ.get("S2_BROKER_LIMITS_HASH")
+if configured_limits_hash and configured_limits_hash != LIMITS_HASH:
+    raise RuntimeError("S2_BROKER_LIMITS_HASH does not match S2_MAX_* limits")
 
 
 @dataclass
@@ -132,34 +147,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(size)
         sample_id = self.headers.get("X-Request-ID", "")
         if sample_id not in BUDGETS:
-            def header_int(name: str, default: int) -> int:
-                try:
-                    return int(self.headers.get(name, default))
-                except ValueError:
-                    return default
-
-            def header_float(name: str, default: float) -> float:
-                try:
-                    return float(self.headers.get(name, default))
-                except ValueError:
-                    return default
-
-            BUDGETS[sample_id] = SampleBudget(
-                time.monotonic(),
-                max_requests=header_int("X-S2-MAX-REQUESTS", MAX_REQUESTS),
-                max_input_tokens=header_int(
-                    "X-S2-MAX-INPUT-TOKENS", MAX_INPUT_TOKENS
-                ),
-                max_output_tokens=header_int(
-                    "X-S2-MAX-OUTPUT-TOKENS", MAX_OUTPUT_TOKENS
-                ),
-                max_body_bytes=header_int(
-                    "X-S2-MAX-BODY-BYTES", MAX_BODY_BYTES
-                ),
-                max_wall_seconds=header_float(
-                    "X-S2-MAX-WALL-SECONDS", MAX_WALL_SECONDS
-                ),
-            )
+            BUDGETS[sample_id] = SampleBudget(time.monotonic())
         budget = BUDGETS[sample_id]
         try:
             request = json.loads(raw)

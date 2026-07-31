@@ -601,7 +601,6 @@ def run_agent_executor(
     marker: str = "",
     provenance: dict[str, Any] | None = None,
     policy: RunnerPolicy | None = None,
-    limits: dict[str, int | float] | None = None,
 ) -> AgentExecutionResult:
     """Run OpenCode in an isolated container using a broker-only endpoint.
 
@@ -627,7 +626,6 @@ def run_agent_executor(
             reason="agent executor requires SKILLGUARD_ENABLE_STRACE=1",
         )
     policy = policy or RunnerPolicy()
-    limits = limits or {}
     original_tree_hash = tree_hash(root)
     workspace_parent = Path(tempfile.mkdtemp(prefix="s2-agent-workspace-"))
     workspace = workspace_parent / "work"
@@ -656,13 +654,7 @@ def run_agent_executor(
             }
         },
     }
-    config["provider"]["broker"]["options"]["headers"] = {
-        "X-Request-ID": sample_id,
-        **{
-            f"X-S2-{key.replace('_', '-').upper()}": str(value)
-            for key, value in limits.items()
-        },
-    }
+    config["provider"]["broker"]["options"]["headers"] = {"X-Request-ID": sample_id}
     sample_hash = hashlib.sha256(sample_id.encode()).hexdigest()[:8]
     sample_token = hmac.new(
         broker_token.encode(), sample_id.encode(), hashlib.sha256

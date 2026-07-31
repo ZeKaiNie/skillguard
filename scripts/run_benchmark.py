@@ -154,6 +154,18 @@ def validate_preflight_receipt(
     return receipt
 
 
+def broker_limits_config_hash(args: argparse.Namespace) -> str:
+    limits = {
+        "max_body_bytes": args.max_body_bytes_per_sample,
+        "max_input_tokens": args.max_input_tokens_per_sample,
+        "max_output_tokens": args.max_output_tokens_per_sample,
+        "max_requests": args.max_requests_per_sample,
+        "max_wall_seconds": args.max_wall_seconds_per_sample,
+    }
+    payload = json.dumps(limits, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def validate_agent_provenance(args: argparse.Namespace) -> dict[str, Any]:
     if os.getenv("SKILLGUARD_ENABLE_STRACE") != "1":
         raise RuntimeError("agent_opencode requires SKILLGUARD_ENABLE_STRACE=1")
@@ -161,10 +173,16 @@ def validate_agent_provenance(args: argparse.Namespace) -> dict[str, Any]:
         "SKILLGUARD_AGENT_RUNTIME_VERSION": os.getenv("SKILLGUARD_AGENT_RUNTIME_VERSION", ""),
         "SKILLGUARD_RUNNER_IMAGE_DIGEST": os.getenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", ""),
         "SKILLGUARD_BROKER_CONFIG_HASH": os.getenv("SKILLGUARD_BROKER_CONFIG_HASH", ""),
+        "SKILLGUARD_BROKER_LIMITS_HASH": os.getenv("SKILLGUARD_BROKER_LIMITS_HASH", ""),
     }
     missing = [name for name, value in required.items() if not value or value == "unknown"]
     if missing:
         raise RuntimeError("missing required S2 provenance: " + ", ".join(missing))
+    expected_limits_hash = broker_limits_config_hash(args)
+    if required["SKILLGUARD_BROKER_LIMITS_HASH"] != expected_limits_hash:
+        raise RuntimeError(
+            "broker limits hash does not match --max-*-per-sample parameters"
+        )
     if not args.preflight_receipt:
         raise RuntimeError("agent_opencode requires --preflight-receipt")
     receipt = validate_preflight_receipt(
@@ -247,13 +265,6 @@ async def audit_one(
                 os.getenv("SKILLGUARD_BROKER_URL", ""),
                 os.getenv("SKILLGUARD_BROKER_TOKEN", ""),
                 run_dir / "evidence" / sample["skill_id"],
-                {
-                    "max_requests": args.max_requests_per_sample,
-                    "max_input_tokens": args.max_input_tokens_per_sample,
-                    "max_output_tokens": args.max_output_tokens_per_sample,
-                    "max_body_bytes": args.max_body_bytes_per_sample,
-                    "max_wall_seconds": args.max_wall_seconds_per_sample,
-                },
             )
         else:
             report = await asyncio.to_thread(audit_directory, path)
@@ -643,6 +654,7 @@ def config_for_run(
         "max_output_tokens_per_sample": args.max_output_tokens_per_sample,
         "max_body_bytes_per_sample": args.max_body_bytes_per_sample,
         "max_wall_seconds_per_sample": args.max_wall_seconds_per_sample,
+        "broker_limits_hash": broker_limits_config_hash(args),
     }
 
 

@@ -129,7 +129,6 @@ def deep_audit_directory(
     agent_broker_url: str = "",
     agent_broker_token: str = "",
     agent_evidence_dir: Path | None = None,
-    agent_limits: dict[str, int | float] | None = None,
 ) -> dict:
     """执行深度审计；Docker 不可用时默认安全降级，不运行宿主机子进程。"""
     if exclude_dirs:
@@ -208,7 +207,6 @@ def deep_audit_directory(
         agent_broker_token=agent_broker_token,
         agent_evidence_dir=agent_evidence_dir,
         agent_root=root,
-        agent_limits=agent_limits,
     )
     conformance = verify_conformance(
         _collect_declared_capabilities(root),
