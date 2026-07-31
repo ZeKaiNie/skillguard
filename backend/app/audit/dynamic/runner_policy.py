@@ -19,7 +19,7 @@ class RunnerPolicy:
     user: str = "65534:65534"
     read_only: bool = True
     pids_limit: int = 64
-    memory: str = "256m"
+    memory: str = "512m"
     cpus: str = "1.0"
     nofile: str = "256:256"
     fsize: str = "16777216:16777216"
