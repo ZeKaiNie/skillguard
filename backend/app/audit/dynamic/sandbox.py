@@ -101,6 +101,7 @@ def parse_harness_output(
                 data.get("payload_started", False),
             )
         ),
+        "missing_dependencies": list(data.get("missing_dependencies", [])),
         "raw_events_bytes": raw_events_bytes,
         "raw_events_limit": raw_events_limit,
         "raw_events_total": raw_events_total,

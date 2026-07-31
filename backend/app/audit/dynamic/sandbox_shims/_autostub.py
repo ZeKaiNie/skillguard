@@ -22,6 +22,8 @@ import importlib.machinery
 import sys
 import types
 
+MISSING_DEPENDENCIES: list[str] = []
+
 
 class _Stub:
     """宽容占位：任何属性访问/调用/运算都返回自身或惰性默认值，尽量不抛错。"""
@@ -130,6 +132,8 @@ class _AutoStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         top = fullname.split(".")[0]
         if top in _REAL_NET_MODULES:
             return None
+        if fullname not in MISSING_DEPENDENCIES:
+            MISSING_DEPENDENCIES.append(fullname)
         return importlib.machinery.ModuleSpec(fullname, self)
 
     def create_module(self, spec):
