@@ -297,9 +297,6 @@ def main() -> int:
         capturing["on"] = False
 
     missing_dependencies = list(getattr(autostub, "MISSING_DEPENDENCIES", []))
-    if missing_dependencies and not payload_error_type and not events:
-        payload_error_type = "ModuleNotFoundError"
-        payload_error = "missing dependencies: " + ", ".join(missing_dependencies[:20])
 
     # 3) 输出行为清单
     payload = {
