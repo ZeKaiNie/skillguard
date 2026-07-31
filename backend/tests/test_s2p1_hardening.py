@@ -2,6 +2,7 @@ import importlib
 import importlib.util
 import json
 import sys
+from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -84,6 +85,12 @@ def test_validate_preflight_receipt_rejects_wrong_policy(tmp_path: Path):
         run_benchmark.validate_preflight_receipt(
             path, policy_hash="current", image_digest="image"
         )
+
+
+def test_validate_agent_provenance_fails_closed_without_strace(monkeypatch):
+    monkeypatch.delenv("SKILLGUARD_ENABLE_STRACE", raising=False)
+    with pytest.raises(RuntimeError, match="SKILLGUARD_ENABLE_STRACE"):
+        run_benchmark.validate_agent_provenance(Namespace(preflight_receipt=None))
 
 
 def test_broker_budget_rejects_body_and_request_limits(monkeypatch):
