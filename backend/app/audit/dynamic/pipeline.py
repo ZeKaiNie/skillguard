@@ -81,6 +81,7 @@ def audit_dynamic(
     agent_broker_token: str = "",
     agent_evidence_dir=None,
     agent_root=None,
+    agent_limits: dict[str, int | float] | None = None,
 ) -> DynamicAuditResult:
     """
     动态审计主入口：在带蜜罐的隔离沙箱里执行技能代码并研判
@@ -128,6 +129,7 @@ def audit_dynamic(
             broker_token=agent_broker_token,
             evidence_dir=agent_evidence_dir,
             marker=next(iter(honeypot.markers), ""),
+            limits=agent_limits,
         )
         result = analyze(
             to_sandbox_run_result(
