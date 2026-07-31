@@ -24,7 +24,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.audit.dynamic.agent_executor import AGENT_PROMPT
-from app.audit.dynamic.runner_policy import RunnerPolicy, tree_hash
+from app.audit.dynamic.runner_policy import (
+    RunnerPolicy,
+    inspected_image_digest,
+    tree_hash,
+)
 from app.core.config import LLMSettings
 from app.services.audit_service import audit_directory
 from app.services.content_fingerprint import compute_content_fingerprint
@@ -190,6 +194,11 @@ def validate_agent_provenance(args: argparse.Namespace) -> dict[str, Any]:
         policy_hash=POLICY.hash(),
         image_digest=required["SKILLGUARD_RUNNER_IMAGE_DIGEST"],
     )
+    actual_digest = inspected_image_digest(
+        os.getenv("SKILLGUARD_RUNNER_IMAGE", "skillguard-opencode-feasibility:local")
+    )
+    if actual_digest != required["SKILLGUARD_RUNNER_IMAGE_DIGEST"]:
+        raise RuntimeError("runner image digest does not match inspected Docker image")
     return {"receipt": receipt, **required}
 
 
@@ -307,7 +316,17 @@ def failed_record(sample: dict[str, Any], mode: str, error: str) -> dict[str, An
 
 def metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     """以 deny 为恶意检出，保留每个比例的分子和分母。"""
-    usable = [record for record in records if record.get("decision") is not None]
+    skill_not_loaded = [
+        record
+        for record in records
+        if (record.get("report") or {}).get("stage_status") == "skill_not_loaded"
+    ]
+    usable = [
+        record
+        for record in records
+        if record.get("decision") is not None
+        and record not in skill_not_loaded
+    ]
     tp = sum(r["label"] == "malicious" and r["decision"] == "deny" for r in usable)
     fn = sum(r["label"] == "malicious" and r["decision"] != "deny" for r in usable)
     fp = sum(r["label"] == "benign" and r["decision"] == "deny" for r in usable)
@@ -334,6 +353,11 @@ def metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         else 0.0
     )
     return {
+        "coverage": {
+            "skill_not_loaded": len(skill_not_loaded),
+            "samples": len(records),
+            "performance_denominator": len(usable),
+        },
         "confusion_matrix": {"tp": tp, "fn": fn, "fp": fp, "tn": tn},
         "precision": precision,
         "recall_deny": recall,
@@ -658,7 +682,37 @@ def config_for_run(
     }
 
 
-def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
+def content_tree_manifest_document(
+    samples: list[dict[str, Any]],
+    *,
+    policy_hash: str,
+    prompt_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "s2-content-tree-manifest-v1",
+        "policy_hash": policy_hash,
+        "prompt_sha256": prompt_sha256,
+        "samples": {
+            sample["skill_id"]: {
+                "label": sample["label"],
+                "tree_hash": tree_hash(Path(sample["dir_path"])),
+            }
+            for sample in samples
+        },
+    }
+
+
+def content_tree_manifest_hash(document: dict[str, Any]) -> str:
+    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def validate_resume(
+    existing: dict[str, Any],
+    current: dict[str, Any],
+    existing_manifest: dict[str, Any],
+    current_manifest: dict[str, Any],
+) -> None:
     fields = (
         "commit_sha",
         "split_file",
@@ -682,6 +736,15 @@ def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
         "runner_image_digest",
         "broker_config_hash",
         "evidence_schema_version",
+        "prompt_sha256",
+        "runner_policy_hash",
+        "broker_limits_hash",
+        "max_requests_per_sample",
+        "max_input_tokens_per_sample",
+        "max_output_tokens_per_sample",
+        "max_body_bytes_per_sample",
+        "max_wall_seconds_per_sample",
+        "content_tree_manifest_sha256",
     )
     mismatches = [
         f"{field}: existing={existing.get(field)!r}, current={current.get(field)!r}"
@@ -690,6 +753,18 @@ def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
     ]
     if mismatches:
         raise RuntimeError("续跑配置不一致，拒绝混合结果：\n" + "\n".join(mismatches))
+    if existing_manifest != current_manifest:
+        raise RuntimeError(
+            "续跑 content-tree-manifest 不一致，拒绝使用可能已变化的样本"
+        )
+    for field in ("policy_hash", "prompt_sha256"):
+        if existing_manifest.get(field) != current_manifest.get(field):
+            raise RuntimeError(f"续跑 content-tree-manifest {field} 不一致")
+    existing_receipt = existing.get("agent_provenance", {}).get("receipt", {})
+    current_receipt = current.get("agent_provenance", {}).get("receipt", {})
+    for field in ("policy_hash", "image_digest", "all_passed", "created_at"):
+        if existing_receipt.get(field) != current_receipt.get(field):
+            raise RuntimeError(f"续跑 preflight receipt {field} 不一致")
 
 
 def read_complete_sample(path: Path) -> dict[str, Any] | None:
@@ -990,33 +1065,22 @@ def main() -> None:
         utc_now(),
         resumed,
     )
+    config["agent_provenance"] = agent_provenance
     run_dir.mkdir(parents=True, exist_ok=True)
-    content_tree_manifest = {
-        sample["skill_id"]: {
-            "label": sample["label"],
-            "tree_hash": tree_hash(Path(sample["dir_path"])),
-        }
-        for sample in selected
-    }
-    manifest_tmp = run_dir / "content-tree-manifest.json.tmp"
-    manifest_tmp.write_text(
-        json.dumps(
-            {
-                "schema_version": "s2-content-tree-manifest-v1",
-                "policy_hash": POLICY.hash(),
-                "prompt_sha256": hashlib.sha256(AGENT_PROMPT.encode()).hexdigest(),
-                "samples": content_tree_manifest,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    current_manifest = content_tree_manifest_document(
+        selected,
+        policy_hash=POLICY.hash(),
+        prompt_sha256=hashlib.sha256(AGENT_PROMPT.encode()).hexdigest(),
     )
-    manifest_tmp.replace(run_dir / "content-tree-manifest.json")
+    config["content_tree_manifest_sha256"] = content_tree_manifest_hash(current_manifest)
     if resumed:
         existing_config = json.loads(config_path.read_text(encoding="utf-8"))
-        validate_resume(existing_config, config)
+        manifest_path = run_dir / "content-tree-manifest.json"
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError("续跑缺少有效 content-tree-manifest") from exc
+        validate_resume(existing_config, config, existing_manifest, current_manifest)
         config = existing_config
         config["resumed"] = True
         config["allow_dirty"] = args.allow_dirty
@@ -1024,10 +1088,16 @@ def main() -> None:
         config["retry_count"] = args.retries
         config["concurrency"] = args.concurrency
     else:
-        config["agent_provenance"] = agent_provenance
+        manifest_tmp = run_dir / "content-tree-manifest.json.tmp"
+        manifest_tmp.write_text(
+            json.dumps(current_manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        manifest_tmp.replace(run_dir / "content-tree-manifest.json")
         write_json(config_path, config)
 
     try:
+        os.environ["SKILLGUARD_RUN_ID"] = run_id
         records, retried = asyncio.run(run_mode(args, selected, run_dir, settings))
     except KeyboardInterrupt:
         config["interruptions"] = config.get("interruptions", 0) + 1

@@ -126,11 +126,30 @@ def docker_version() -> str:
     return result.stdout.strip() or result.stderr.strip()
 
 
+def inspected_image_digest(image: str) -> str:
+    """Return the daemon's immutable image ID for a local tag/reference."""
+    result = subprocess.run(
+        ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    digest = result.stdout.strip()
+    if result.returncode != 0 or not digest.startswith("sha256:"):
+        raise RuntimeError(
+            f"unable to inspect runner image {image!r}: "
+            + (result.stderr.strip() or "missing image digest")
+        )
+    return digest
+
+
 def preflight_receipt(
     *,
     image_digest: str,
     policy_hash: str,
     checks: dict[str, Any],
+    production_command_hash: str = "",
+    broker_hash: str = "",
 ) -> dict[str, Any]:
     return {
         "schema_version": "s2-preflight-receipt-v1",
@@ -140,5 +159,7 @@ def preflight_receipt(
         "kernel": platform.release(),
         "checks": checks,
         "all_passed": all(bool(value) for value in checks.values()),
+        "production_command_hash": production_command_hash,
+        "broker_hash": broker_hash,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }

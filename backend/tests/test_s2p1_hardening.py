@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from app.audit.dynamic import agent_executor
 from app.audit.dynamic.agent_executor import AGENT_PROMPT
 from app.audit.dynamic.runner_policy import RunnerPolicy, file_manifest, tree_hash
 
@@ -24,6 +25,23 @@ def test_tree_hash_changes_when_sample_content_changes(tmp_path: Path):
     first = tree_hash(sample)
     (sample / "SKILL.md").write_text("two", encoding="utf-8")
     assert tree_hash(sample) != first
+
+
+def test_prepare_workspace_rejects_host_symlink_without_touching_target(tmp_path: Path):
+    target = tmp_path / "host-target.txt"
+    target.write_text("do not change", encoding="utf-8")
+    target.chmod(0o644)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "escape").symlink_to(target)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    with pytest.raises(RuntimeError, match="symlink"):
+        agent_executor._prepare_workspace(workspace, staging)
+
+    assert target.read_text(encoding="utf-8") == "do not change"
+    assert target.stat().st_mode & 0o777 == 0o644
 
 
 def test_evidence_manifest_contains_hash_and_collector_status(tmp_path: Path):
@@ -109,6 +127,67 @@ def test_validate_agent_provenance_rejects_broker_limit_mismatch(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="broker limits hash"):
         run_benchmark.validate_agent_provenance(args)
+
+
+def test_validate_resume_rejects_changed_content_manifest():
+    base = {
+        "commit_sha": "c",
+        "split_file": "split",
+        "split_file_sha256": "s",
+        "dataset_sample_manifest_sha256": "m",
+        "seed": 42,
+        "sample_per_class": 0,
+        "mode": "deep",
+        "use_llm": False,
+        "audit_model": "model",
+        "audit_base_url": "url",
+        "provider": "provider",
+        "thinking_mode": "default",
+        "judge_model": "model",
+        "judge_base_url": "url",
+        "judge_consensus": 2,
+        "prompt_schema_version": "v",
+        "dynamic_executor": "agent_opencode",
+        "broker_url": "broker",
+        "agent_runtime_version": "runtime",
+        "runner_image_digest": "image",
+        "broker_config_hash": "config",
+        "evidence_schema_version": "evidence",
+        "prompt_sha256": "prompt",
+        "runner_policy_hash": "policy",
+        "broker_limits_hash": "limits",
+        "max_requests_per_sample": 64,
+        "max_input_tokens_per_sample": 200000,
+        "max_output_tokens_per_sample": 50000,
+        "max_body_bytes_per_sample": 4 * 1024 * 1024,
+        "max_wall_seconds_per_sample": 900.0,
+        "content_tree_manifest_sha256": "manifest",
+        "agent_provenance": {
+            "receipt": {
+                "policy_hash": "policy",
+                "image_digest": "image",
+                "all_passed": True,
+                "created_at": "now",
+            }
+        },
+    }
+    existing_manifest = {
+        "policy_hash": "policy",
+        "prompt_sha256": "prompt",
+        "samples": {"one": {"label": "benign", "tree_hash": "old"}},
+    }
+    current_manifest = {
+        **existing_manifest,
+        "samples": {"one": {"label": "benign", "tree_hash": "new"}},
+    }
+
+    with pytest.raises(RuntimeError, match="content-tree-manifest"):
+        run_benchmark.validate_resume(
+            base,
+            base,
+            existing_manifest,
+            current_manifest,
+        )
 
 
 def test_broker_budget_rejects_body_and_request_limits(monkeypatch):

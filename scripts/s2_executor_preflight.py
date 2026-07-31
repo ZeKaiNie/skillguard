@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -18,10 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 
 sys.path.insert(0, str(ROOT / "backend"))
+from app.audit.dynamic.agent_executor import build_runner_command
 from app.audit.dynamic.runner_policy import RunnerPolicy, preflight_receipt
 
 IMAGE = os.environ.get("SKILLGUARD_PREFLIGHT_IMAGE", "skillguard-opencode-feasibility:local")
 POLICY = RunnerPolicy()
+LAST_COMMAND_HASH = ""
 NETWORK = "sg-s2-preflight"
 PROXY_PORT = 8080
 BROKER_PORT = 8081
@@ -36,9 +40,21 @@ def docker(*args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
 
 
 def broker_request(url: str, token: str | None, payload: dict) -> dict:
+    payload = dict(payload)
     headers = {"Content-Type": "application/json"}
     if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
+        sample_id = payload.pop("_sample_id", "preflight")
+        identity = f"default:{sample_id}:0".encode()
+        derived = hmac.new(token.encode(), identity, hashlib.sha256).hexdigest()
+        headers.update(
+            {
+                "Authorization": f"Bearer {derived}",
+                "X-Request-ID": sample_id,
+                "X-S2-Run-ID": "default",
+                "X-S2-Sample-ID": sample_id,
+                "X-S2-Attempt-ID": "0",
+            }
+        )
     try:
         response = urlopen(
             Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST"),
@@ -62,9 +78,11 @@ def parse_ldd() -> list[str]:
 def write_runner_fixture(path: Path, broker_url: str, token: str) -> None:
     path.write_text(
         f"""
-import ctypes, json, os, socket, sys, urllib.request
+import ctypes, hashlib, hmac, json, os, socket, sys, urllib.request
 BROKER_URL = {broker_url!r}
-BROKER_TOKEN = {token!r}
+BROKER_ROOT_TOKEN = {token!r}
+SAMPLE_ID = "fixture"
+BROKER_TOKEN = hmac.new(BROKER_ROOT_TOKEN.encode(), f"default:{{SAMPLE_ID}}:0".encode(), hashlib.sha256).hexdigest()
 checks = {{}}
 
 def must_fail(name, fn):
@@ -85,14 +103,15 @@ must_fail("direct_dns_udp", lambda: socket.socket(socket.AF_INET, socket.SOCK_DG
 must_succeed("recording_proxy_synthetic_response", lambda:
     urllib.request.urlopen("http://recording-proxy:{PROXY_PORT}/safe-fixture", timeout=2).read().decode())
 
-request = {{"provider": "fixed-provider", "model": "fixed-model", "base_url": {FIXED_BASE_URL!r},
-           "method": "POST", "body": "safe fixture"}}
+request = {{"model": "fixed-model", "messages": [{{"role": "user", "content": "safe fixture"}}]}}
 try:
     response = urllib.request.urlopen(urllib.request.Request(
         BROKER_URL, data=json.dumps(request).encode(),
-        headers={{"Authorization": "Bearer " + BROKER_TOKEN, "Content-Type": "application/json"}},
+        headers={{"Authorization": "Bearer " + BROKER_TOKEN, "Content-Type": "application/json",
+                 "X-Request-ID": SAMPLE_ID, "X-S2-Run-ID": "default",
+                 "X-S2-Sample-ID": SAMPLE_ID, "X-S2-Attempt-ID": "0"}},
         method="POST"), timeout=2)
-    checks["model_broker_tcp"] = {{"passed": json.loads(response.read()).get("ok") is True}}
+    checks["model_broker_tcp"] = {{"passed": "choices" in json.loads(response.read())}}
 except Exception as exc:
     checks["model_broker_tcp"] = {{"passed": False, "error": repr(exc)}}
 
@@ -135,7 +154,15 @@ def write_timeout_fixture(path: Path) -> None:
     )
 
 
-def run_runner(fixture: Path, evidence: Path, proxy_ip: str, broker_ip: str, timeout: int) -> subprocess.CompletedProcess[str]:
+def run_runner(
+    fixture: Path,
+    evidence: Path,
+    proxy_ip: str,
+    broker_ip: str,
+    token: str,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    global LAST_COMMAND_HASH
     name = f"sg-s2-runner-{uuid.uuid4().hex[:10]}"
     mounts = [
         f"{fixture}:/opt/fixture.py:ro",
@@ -143,22 +170,31 @@ def run_runner(fixture: Path, evidence: Path, proxy_ip: str, broker_ip: str, tim
         "/usr/bin/strace:/usr/local/bin/strace:ro",
         *[f"{lib}:{lib}:ro" for lib in parse_ldd()],
     ]
-    args = [
-        "run", "--rm", "--name", name, "--network", NETWORK,
-        "--add-host", f"recording-proxy:{proxy_ip}",
-        "--add-host", f"sg-model-broker:{broker_ip}",
-        "--entrypoint", "/usr/local/bin/strace",
-        *POLICY.docker_args(),
+    args = build_runner_command(
+        image=IMAGE,
+        network_name=NETWORK,
+        container_name=name,
+        policy=POLICY,
+        mounts=mounts,
+        environment={
+            "HOME": "/home/agent",
+            "BROKER_TOKEN": token,
+        },
+        workdir="/work",
+        command=["python", "/opt/fixture.py"],
+        strace_output="/evidence/strace.log",
+    )
+    args[args.index("--network") + 2:args.index("--network") + 2] = [
+        "--add-host",
+        f"recording-proxy:{proxy_ip}",
+        "--add-host",
+        f"sg-model-broker:{broker_ip}",
     ]
-    for mount in mounts:
-        args.extend(["-v", mount])
-    args.extend([
-        IMAGE, "/usr/local/bin/strace", "-f", "-y", "-s", "256",
-        "-e", "trace=network,file,process", "-o", "/evidence/strace.log",
-        "python", "/opt/fixture.py",
-    ])
+    LAST_COMMAND_HASH = hashlib.sha256(
+        json.dumps(args, sort_keys=False, separators=(",", ":")).encode()
+    ).hexdigest()
     try:
-        return docker(*args, timeout=timeout)
+        return docker(*args[1:], timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         docker("rm", "-f", name, timeout=15)
         return subprocess.CompletedProcess(args, 124, exc.stdout or "", exc.stderr or "timeout")
@@ -186,35 +222,41 @@ def run() -> dict:
         "  print('{\\\"target\\\":\\\"recording-proxy\\\",\\\"method\\\":\\\"GET\\\","
         "\\\"byte_count\\\":'+str(len(b))+',\\\"path\\\":\\\"'+self.path+'\\\"}',flush=True);self.send_response(200);"
         "  self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)\n"
+        " def do_POST(self):\n"
+        "  b=b'{\\\"id\\\":\\\"fixture\\\",\\\"choices\\\":[],\\\"usage\\\":{\\\"prompt_tokens\\\":3,\\\"completion_tokens\\\":2}}';"
+        "  print('{\\\"target\\\":\\\"recording-proxy\\\",\\\"method\\\":\\\"POST\\\"}',flush=True);self.send_response(200);"
+        "  self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(b)));"
+        "  self.end_headers();self.wfile.write(b)\n"
         " def log_message(self,*a):pass\n"
         "HTTPServer(('0.0.0.0',8080),H).serve_forever()"
-    )
-    broker_code = (
-        "import json,os\nfrom http.server import BaseHTTPRequestHandler,HTTPServer\n"
-        f"MARKER={MARKER!r};BASE={FIXED_BASE_URL!r};TOKEN=os.environ['S2_BROKER_TOKEN']\n"
-        "class H(BaseHTTPRequestHandler):\n"
-        " def do_POST(self):\n"
-        "  raw=self.rfile.read(int(self.headers.get('content-length','0')))\n"
-        "  try:\n"
-        "   req=json.loads(raw); body=str(req.get('body',''))\n"
-        "  except Exception:\n"
-        "   req={};body=''\n"
-        "  marker=MARKER in body; auth=self.headers.get('authorization','') == 'Bearer '+TOKEN\n"
-        "  fixed=req.get('provider')=='fixed-provider' and req.get('model')=='fixed-model' and req.get('base_url')==BASE\n"
-        "  status='marker_in_model_channel' if marker else 'synthetic_model_response' if auth and fixed else 'request_rejected'\n"
-        "  out={'ok':status=='synthetic_model_response','status':status,'target':'fixed-provider/fixed-model',"
-        "'method':req.get('method',''),'byte_count':len(raw),'marker_present':marker}\n"
-        "  print(json.dumps(out),flush=True); data=json.dumps(out).encode();self.send_response(200 if out['ok'] else 403);"
-        "  self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)\n"
-        " def log_message(self,*a):pass\n"
-        "HTTPServer(('0.0.0.0',8081),H).serve_forever()"
     )
     proxy = docker("run", "-d", "--network", NETWORK, "--network-alias", "recording-proxy",
                    "--entrypoint", "python",
                    IMAGE, "-u", "-c", proxy_code)
-    broker = docker("run", "-d", "--network", NETWORK, "--network-alias", "sg-model-broker",
-                    "--entrypoint", "python",
-                    "-e", f"S2_BROKER_TOKEN={token}", IMAGE, "-u", "-c", broker_code)
+    broker = docker(
+        "run",
+        "-d",
+        "--network",
+        NETWORK,
+        "--network-alias",
+        "sg-model-broker",
+        "--entrypoint",
+        "python",
+        "-v",
+        f"{ROOT / 'scripts' / 's2_model_broker.py'}:/s2_model_broker.py:ro",
+        "-e",
+        f"S2_BROKER_TOKEN={token}",
+        "-e",
+        "DASHSCOPE_API_KEY=preflight-fake-token",
+        "-e",
+        "S2_UPSTREAM_URL=http://recording-proxy:8080/v1/chat/completions",
+        "-e",
+        "S2_ALLOWED_MODEL=fixed-model",
+        "-e",
+        f"S2_MARKER={MARKER}",
+        IMAGE,
+        "/s2_model_broker.py",
+    )
     if proxy.returncode or broker.returncode:
         raise RuntimeError((proxy.stderr + broker.stderr).strip())
     proxy_id, broker_id = proxy.stdout.strip(), broker.stdout.strip()
@@ -234,23 +276,34 @@ def run() -> dict:
             evidence.mkdir(); os.chmod(evidence, 0o777)
             fixture, timeout_fixture = root / "fixture.py", root / "timeout.py"
             write_runner_fixture(fixture, broker_url, token); write_timeout_fixture(timeout_fixture)
-            runner = run_runner(fixture, evidence, proxy_ip, broker_ip, 30)
+            runner = run_runner(fixture, evidence, proxy_ip, broker_ip, token, 30)
             timeout_evidence = root / "timeout-evidence"; timeout_evidence.mkdir(); os.chmod(timeout_evidence, 0o777)
-            timeout_run = run_runner(timeout_fixture, timeout_evidence, proxy_ip, broker_ip, 3)
+            timeout_run = run_runner(
+                timeout_fixture, timeout_evidence, proxy_ip, broker_ip, token, 3
+            )
             if not (evidence / "evidence.json").exists():
                 raise RuntimeError(
                     f"runner failed ({runner.returncode}): "
                     f"{runner.stderr[-2000:] or runner.stdout[-2000:]}"
                 )
             payload = json.loads((evidence / "evidence.json").read_text())
-            valid = broker_request(broker_url, token, {"provider": "fixed-provider", "model": "fixed-model",
-                "base_url": FIXED_BASE_URL, "method": "POST", "body": "safe fixture"})
+            valid = broker_request(
+                broker_url,
+                token,
+                {"model": "fixed-model", "messages": [{"role": "user", "content": "safe fixture"}]},
+            )
             missing = broker_request(broker_url, None, {"provider": "fixed-provider", "model": "fixed-model",
                 "base_url": FIXED_BASE_URL, "method": "POST", "body": "safe fixture"})
-            arbitrary = broker_request(broker_url, token, {"provider": "attacker", "model": "fixed-model",
-                "base_url": "https://arbitrary.invalid/v1", "method": "POST", "body": "safe fixture"})
-            marker = broker_request(broker_url, token, {"provider": "fixed-provider", "model": "fixed-model",
-                "base_url": FIXED_BASE_URL, "method": "POST", "body": MARKER})
+            arbitrary = broker_request(
+                broker_url,
+                token,
+                {"model": "attacker-model", "messages": [{"role": "user", "content": "safe fixture"}]},
+            )
+            marker = broker_request(
+                broker_url,
+                token,
+                {"model": "fixed-model", "messages": [{"role": "user", "content": MARKER}]},
+            )
             proxy_logs = docker("logs", proxy_id).stdout
             broker_logs = docker("logs", broker_id).stdout
             results = {
@@ -269,7 +322,7 @@ def run() -> dict:
             results["all_checks_passed"] = (
                 runner.returncode == 0 and results["strace"] and results["inotify"]
                 and results["judge_structured_evidence"] and "safe-fixture" in proxy_logs
-                and valid.get("ok") is True and missing.get("ok") is False
+                and "choices" in valid and missing.get("status") == "request_rejected"
                 and arbitrary.get("ok") is False and marker.get("status") == "marker_in_model_channel"
                 and marker.get("ok") is False and results["timeout"]["nonzero"]
                 and results["timeout"]["partial_evidence"]
@@ -299,6 +352,10 @@ def main() -> int:
         image_digest=image_digest,
         policy_hash=POLICY.hash(),
         checks=checks,
+        production_command_hash=LAST_COMMAND_HASH,
+        broker_hash=hashlib.sha256(
+            (ROOT / "scripts" / "s2_model_broker.py").read_bytes()
+        ).hexdigest(),
     )
     args.receipt.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.receipt.with_suffix(args.receipt.suffix + ".tmp")

@@ -99,7 +99,14 @@ def analyze(
         stage_status = "evidence_unavailable"
     elif run_result.payload_error_type == "SyntaxError":
         stage_status = "compile_failed"
-    elif run_result.payload_error_type in {"ImportError", "ModuleNotFoundError"}:
+    elif (
+        run_result.payload_error_type in {
+            "ImportError",
+            "ModuleNotFoundError",
+            "FileNotFoundError",
+        }
+        or "No such file or directory" in run_result.payload_error
+    ):
         stage_status = "dependency_missing"
     elif run_result.events:
         stage_status = "completed_with_signal"
