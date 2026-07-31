@@ -737,6 +737,7 @@ with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
         *policy.docker_args(),
         "-e", "OPENCODE_CONFIG_CONTENT=" + json.dumps(config),
         "-e", "BROKER_TOKEN=" + sample_token,
+        "-e", "HOME=/home/agent",
         "-v", f"{workspace}:/work:rw", "-v", f"{staging}:/evidence-staging:rw",
         "-w", "/work", image,
         "run", "--pure", "--auto", "--format", "json", "--dir", "/work",

@@ -28,7 +28,7 @@ class RunnerPolicy:
     tmpfs: tuple[str, ...] = (
         "/tmp:rw,noexec,nosuid,size=16m",
         "/run:rw,noexec,nosuid,size=1m",
-        "/home/agent:rw,noexec,nosuid,size=64m",
+            "/home/agent:rw,noexec,nosuid,size=64m,mode=1777",
     )
 
     def as_dict(self) -> dict[str, Any]:
