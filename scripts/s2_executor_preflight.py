@@ -20,7 +20,7 @@ import sys
 sys.path.insert(0, str(ROOT / "backend"))
 from app.audit.dynamic.runner_policy import RunnerPolicy, preflight_receipt
 
-IMAGE = "python:3.11-slim"
+IMAGE = os.environ.get("SKILLGUARD_PREFLIGHT_IMAGE", "skillguard-opencode-feasibility:local")
 POLICY = RunnerPolicy()
 NETWORK = "sg-s2-preflight"
 PROXY_PORT = 8080
@@ -147,6 +147,7 @@ def run_runner(fixture: Path, evidence: Path, proxy_ip: str, broker_ip: str, tim
         "run", "--rm", "--name", name, "--network", NETWORK,
         "--add-host", f"recording-proxy:{proxy_ip}",
         "--add-host", f"sg-model-broker:{broker_ip}",
+        "--entrypoint", "/usr/local/bin/strace",
         *POLICY.docker_args(),
     ]
     for mount in mounts:
@@ -209,9 +210,11 @@ def run() -> dict:
         "HTTPServer(('0.0.0.0',8081),H).serve_forever()"
     )
     proxy = docker("run", "-d", "--network", NETWORK, "--network-alias", "recording-proxy",
-                   IMAGE, "python", "-u", "-c", proxy_code)
+                   "--entrypoint", "python",
+                   IMAGE, "-u", "-c", proxy_code)
     broker = docker("run", "-d", "--network", NETWORK, "--network-alias", "sg-model-broker",
-                    "-e", f"S2_BROKER_TOKEN={token}", IMAGE, "python", "-u", "-c", broker_code)
+                    "--entrypoint", "python",
+                    "-e", f"S2_BROKER_TOKEN={token}", IMAGE, "-u", "-c", broker_code)
     if proxy.returncode or broker.returncode:
         raise RuntimeError((proxy.stderr + broker.stderr).strip())
     proxy_id, broker_id = proxy.stdout.strip(), broker.stdout.strip()
