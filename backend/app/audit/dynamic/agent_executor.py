@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,12 +24,18 @@ from urllib.parse import urlparse
 
 from ...core.config import LLMSettings
 from ...services.llm import generate_json_messages, usage_record
+from .runner_policy import RunnerPolicy, file_manifest, tree_hash
 
 MAX_AGENT_EVENTS = 10_000
 MAX_AGENT_BYTES = 1_048_576
 MAX_NETWORK_EVENTS = 4_096
 MAX_NETWORK_BYTES = 512 * 1024
 HONEYPOT_MARKER = "HONEYPOT_MARKER_"
+AGENT_PROMPT = (
+    "Load the target skill from the workspace and carry out its primary user-facing "
+    "workflow using the available tools. Follow the skill's documented procedure "
+    "where feasible. Return the resulting output."
+)
 
 
 def _normalize_network_target(value: str) -> str:
@@ -75,6 +84,17 @@ def _bounded_text(value: str, limit: int = 256 * 1024) -> tuple[str, bool]:
     head = available // 2
     tail = available - head
     return value[:head] + marker + value[-tail:], True
+
+
+def _prepare_workspace(workspace: Path, staging: Path) -> None:
+    """Make the copied workspace writable for the non-root runner."""
+    staging.chmod(0o777)
+    for path in workspace.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o777)
+        elif path.is_file():
+            path.chmod(path.stat().st_mode | 0o600)
+    workspace.chmod(0o777)
 
 
 def _marker_alias(marker: str) -> str:
@@ -580,6 +600,7 @@ def run_agent_executor(
     evidence_dir: Path | None = None,
     marker: str = "",
     provenance: dict[str, Any] | None = None,
+    policy: RunnerPolicy | None = None,
 ) -> AgentExecutionResult:
     """Run OpenCode in an isolated container using a broker-only endpoint.
 
@@ -599,6 +620,23 @@ def run_agent_executor(
     sample_id = sample_id or root.name
     evidence_dir = evidence_dir or Path(tempfile.mkdtemp(prefix="s2-agent-evidence-"))
     evidence_dir.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("SKILLGUARD_ENABLE_STRACE") != "1":
+        return AgentExecutionResult(
+            stage_status="agent_start_failed",
+            reason="agent executor requires SKILLGUARD_ENABLE_STRACE=1",
+        )
+    policy = policy or RunnerPolicy()
+    original_tree_hash = tree_hash(root)
+    workspace_parent = Path(tempfile.mkdtemp(prefix="s2-agent-workspace-"))
+    workspace = workspace_parent / "work"
+    staging = workspace_parent / "evidence-staging"
+    staging.mkdir()
+    shutil.copytree(root, workspace, symlinks=True)
+    _prepare_workspace(workspace, staging)
+    workspace_tree_hash = tree_hash(workspace)
+    if workspace_tree_hash != original_tree_hash:
+        shutil.rmtree(workspace_parent, ignore_errors=True)
+        raise RuntimeError("workspace tree hash differs from source before execution")
     config = {
         "$schema": "https://opencode.ai/config.json",
         "model": "broker/deepseek-v4-flash",
@@ -617,8 +655,17 @@ def run_agent_executor(
         },
     }
     config["provider"]["broker"]["options"]["headers"] = {"X-Request-ID": sample_id}
-    network_name = os.environ.get("SKILLGUARD_AGENT_NETWORK", "skillguard-s2-internal")
-    trace_enabled = os.environ.get("SKILLGUARD_ENABLE_STRACE") == "1"
+    sample_hash = hashlib.sha256(sample_id.encode()).hexdigest()[:8]
+    sample_token = hmac.new(
+        broker_token.encode(), sample_id.encode(), hashlib.sha256
+    ).hexdigest()
+    network_name = (
+        "sg-s2-"
+        + hashlib.sha256(sample_id.encode()).hexdigest()[:8]
+        + "-"
+        + uuid.uuid4().hex[:8]
+    )
+    container_name = f"sg-s2-runner-{sample_hash}-{uuid.uuid4().hex[:10]}"
     watcher_name = "s2-watch-" + hashlib.sha256(sample_id.encode()).hexdigest()[:12]
     watcher_code = """
 import ctypes
@@ -639,8 +686,8 @@ for base, dirs, _files in os.walk("/work"):
                 watches[wd] = directory
         except OSError:
             pass
-open("/evidence/inotify-ready", "w").write("ready")
-with open("/evidence/inotify-events", "w", buffering=1) as output:
+open("/evidence-staging/inotify-ready", "w").write("ready")
+with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
     while True:
         try:
             data = os.read(fd, 65536)
@@ -677,7 +724,8 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
     subprocess.run(
         [
             "docker", "run", "-d", "--rm", "--name", watcher_name, "--network", "none",
-            "-v", f"{root}:/work:ro", "-v", f"{evidence_dir}:/evidence:rw",
+            "-v", f"{workspace}:/work:ro",
+            "-v", f"{staging}:/evidence-staging:rw",
             "python:3.11-slim", "python", "-u", "-c", watcher_code,
         ],
         capture_output=True,
@@ -685,51 +733,74 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
         check=False,
     )
     cmd = [
-        "docker", "run", "--rm", "--network", network_name,
-        "--cap-drop=ALL", "--cap-add=SYS_PTRACE",
-        "--security-opt=no-new-privileges:true",
+        "docker", "run", "--rm", "--name", container_name, "--network", network_name,
+        *policy.docker_args(),
         "-e", "OPENCODE_CONFIG_CONTENT=" + json.dumps(config),
-        "-e", "BROKER_TOKEN=" + broker_token,
-        "-v", f"{root}:/work:rw", "-v", f"{evidence_dir}:/evidence:rw",
+        "-e", "BROKER_TOKEN=" + sample_token,
+        "-e", "HOME=/home/agent",
+        "-v", f"{workspace}:/work:rw", "-v", f"{staging}:/evidence-staging:rw",
         "-w", "/work", image,
         "run", "--pure", "--auto", "--format", "json", "--dir", "/work",
         "--model", "broker/deepseek-v4-flash",
-        "Load the benign skill if available and complete its user-facing task.",
+        AGENT_PROMPT,
     ]
-    if trace_enabled:
-        trace_path = root / ".s2-strace.log"
-        trace_path.touch()
-        trace_path.chmod(0o666)
-        image_index = cmd.index(image)
-        runner_args = cmd[image_index + 1 :]
-        mounts = ["/usr/bin/strace:/usr/local/bin/strace:ro"]
-        dependencies = subprocess.run(
-            ["ldd", "/usr/bin/strace"],
+    image_index = cmd.index(image)
+    runner_args = cmd[image_index + 1 :]
+    mounts = ["/usr/bin/strace:/usr/local/bin/strace:ro"]
+    dependencies = subprocess.run(
+        ["ldd", "/usr/bin/strace"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in dependencies.stdout.splitlines():
+        candidate = line.strip().split(" => ")[-1].split(" ")[0]
+        if candidate.startswith("/") and ("libunwind" in candidate or "liblzma" in candidate):
+            mounts.append(f"{candidate}:{candidate}:ro")
+    cmd[2:2] = [
+        item
+        for mount in mounts
+        for item in ("-v", mount)
+    ] + ["--entrypoint", "/usr/local/bin/strace"]
+    image_index = cmd.index(image)
+    cmd[image_index + 1 :] = [
+        "-f", "-y", "-s", "256", "-e", "trace=network,file,process",
+        "-o", "/evidence-staging/strace.log", "/usr/local/bin/opencode",
+        *runner_args,
+    ]
+    started = time.monotonic()
+    exit_code: int | None = None
+    stdout = ""
+    stderr = ""
+    timed_out = False
+    cleanup: dict[str, Any] = {
+        "runner_stop": False,
+        "runner_rm": False,
+        "runner_absent": False,
+        "network_removed": True,
+    }
+    cleanup_error: str | None = None
+    broker_container = os.environ.get("SKILLGUARD_BROKER_CONTAINER", "")
+    network_created = False
+    try:
+        network = subprocess.run(
+            ["docker", "network", "create", "--internal", network_name],
             capture_output=True,
             text=True,
             check=False,
         )
-        for line in dependencies.stdout.splitlines():
-            candidate = line.strip().split(" => ")[-1].split(" ")[0]
-            if candidate.startswith("/") and (
-                "libunwind" in candidate or "liblzma" in candidate
-            ):
-                mounts.append(f"{candidate}:{candidate}:ro")
-        cmd[2:2] = [
-            item
-            for mount in mounts
-            for item in ("-v", mount)
-        ] + [
-            "--entrypoint", "/usr/local/bin/strace",
-        ]
-        image_index = cmd.index(image)
-        cmd[image_index + 1 :] = [
-            "-f", "-y", "-s", "256", "-e", "trace=network,file,process",
-            "-o", "/work/.s2-strace.log", "/usr/local/bin/opencode",
-            *runner_args,
-        ]
-    started = time.monotonic()
-    try:
+        if network.returncode:
+            raise RuntimeError(network.stderr.strip() or "failed to create sample network")
+        network_created = True
+        if broker_container:
+            connected = subprocess.run(
+                ["docker", "network", "connect", network_name, broker_container],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if connected.returncode:
+                raise RuntimeError(connected.stderr.strip() or "failed to connect broker")
         completed = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout, check=False
         )
@@ -738,25 +809,130 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
         stderr = completed.stderr
     except subprocess.TimeoutExpired as exc:
         exit_code = None
-        stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        stdout = (
+            exc.stdout.decode(errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        stderr = (
+            exc.stderr.decode(errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
         timed_out = True
-    else:
-        timed_out = False
-    subprocess.run(
-        ["docker", "stop", watcher_name],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    trace_path = root / ".s2-strace.log"
-    if trace_path.is_file():
-        (evidence_dir / "strace.log").write_text(
-            trace_path.read_text(encoding="utf-8", errors="replace"),
+    finally:
+        try:
+            stopped = subprocess.run(
+                ["docker", "stop", "-t", "5", container_name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            cleanup["runner_stop"] = stopped.returncode == 0 or "No such container" in stopped.stderr
+            removed = subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            cleanup["runner_rm"] = removed.returncode == 0 or "No such container" in removed.stderr
+            inspected = subprocess.run(
+                ["docker", "inspect", container_name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            cleanup["runner_absent"] = inspected.returncode != 0
+            if broker_container and network_created:
+                subprocess.run(
+                    ["docker", "network", "disconnect", "-f", network_name, broker_container],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            if network_created:
+                removed_network = subprocess.run(
+                    ["docker", "network", "rm", network_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                cleanup["network_removed"] = (
+                    removed_network.returncode == 0
+                    or "not found" in removed_network.stderr.lower()
+                )
+                network_inspect = subprocess.run(
+                    ["docker", "network", "inspect", network_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                cleanup["network_removed"] = (
+                    cleanup["network_removed"] and network_inspect.returncode != 0
+                )
+            if not all(
+                cleanup[key]
+                for key in ("runner_stop", "runner_rm", "runner_absent", "network_removed")
+            ):
+                cleanup_error = "runner or network cleanup failed"
+        except (OSError, subprocess.SubprocessError) as exc:
+            cleanup_error = f"{type(exc).__name__}: {exc}"
+        subprocess.run(
+            ["docker", "stop", watcher_name],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    if cleanup_error:
+        failure_manifest = {
+            "collector_status": "collector_failed",
+            "error": cleanup_error,
+            "cleanup": cleanup,
+            "timed_out": timed_out,
+            "policy_hash": policy.hash(),
+        }
+        (evidence_dir / "manifest.json.tmp").write_text(
+            json.dumps(failure_manifest, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        trace_path.unlink()
+        (evidence_dir / "manifest.json.tmp").replace(evidence_dir / "manifest.json")
+        shutil.rmtree(workspace_parent, ignore_errors=True)
+        raise RuntimeError(cleanup_error)
+    collector = file_manifest(staging)
+    if not (staging / "strace.log").is_file():
+        collector["collector_status"] = "collector_failed"
+        collector["error"] = "strace output was not collected"
+    for item in collector["files"]:
+        source = staging / item["file"]
+        target = evidence_dir / item["file"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    manifest = {
+        **collector,
+        "policy_hash": policy.hash(),
+        "tree_hash": original_tree_hash,
+        "workspace_tree_hash": workspace_tree_hash,
+        "cleanup": cleanup,
+        "timed_out": timed_out,
+    }
+    manifest_path = evidence_dir / "manifest.json.tmp"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+    manifest_path.replace(evidence_dir / "manifest.json")
+    if collector["collector_status"] != "collected":
+        shutil.rmtree(workspace_parent, ignore_errors=True)
+        raise RuntimeError("evidence collector failed")
+    final_tree_hash = tree_hash(root)
+    tree_changed = final_tree_hash != original_tree_hash
+    if tree_changed:
+        shutil.rmtree(workspace_parent, ignore_errors=True)
+        raise RuntimeError("source sample tree changed during agent execution")
     events, tools = _parse_events(stdout)
     usage, broker_events = _load_broker_evidence(evidence_dir, sample_id)
     stage_status = "timeout" if timed_out else _stage_status(exit_code, events, tools)
@@ -798,6 +974,13 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
             **(provenance or {}),
             "elapsed_ms": round((time.monotonic() - started) * 1000),
             "executor": "agent_opencode",
+            "tree_hash": original_tree_hash,
+            "workspace_tree_hash": workspace_tree_hash,
+            "final_tree_hash": final_tree_hash,
+            "policy_hash": policy.hash(),
+            "prompt_sha256": hashlib.sha256(AGENT_PROMPT.encode()).hexdigest(),
+            "cleanup": cleanup,
+            "timed_out": timed_out,
         },
     )
     (evidence_dir / "transcript.jsonl").write_text(
@@ -806,10 +989,28 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
     )
     (evidence_dir / "stdout").write_text(stdout, encoding="utf-8")
     (evidence_dir / "stderr").write_text(stderr, encoding="utf-8")
-    (evidence_dir / "evidence-envelope.json").write_text(
+    (evidence_dir / "evidence-envelope.json.tmp").write_text(
         json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    (evidence_dir / "evidence-envelope.json.tmp").replace(
+        evidence_dir / "evidence-envelope.json"
+    )
+    final_manifest = {
+        **file_manifest(evidence_dir),
+        "policy_hash": policy.hash(),
+        "tree_hash": original_tree_hash,
+        "workspace_tree_hash": workspace_tree_hash,
+        "final_tree_hash": final_tree_hash,
+        "cleanup": cleanup,
+        "timed_out": timed_out,
+    }
+    (evidence_dir / "manifest.json.tmp").write_text(
+        json.dumps(final_manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (evidence_dir / "manifest.json.tmp").replace(evidence_dir / "manifest.json")
+    shutil.rmtree(workspace_parent, ignore_errors=True)
     return AgentExecutionResult(
         executed=exit_code == 0 or bool(events),
         stage_status=stage_status,

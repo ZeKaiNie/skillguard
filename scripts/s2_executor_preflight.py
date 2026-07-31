@@ -14,7 +14,14 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-IMAGE = "python:3.11-slim"
+ROOT = Path(__file__).resolve().parents[1]
+import sys
+
+sys.path.insert(0, str(ROOT / "backend"))
+from app.audit.dynamic.runner_policy import RunnerPolicy, preflight_receipt
+
+IMAGE = os.environ.get("SKILLGUARD_PREFLIGHT_IMAGE", "skillguard-opencode-feasibility:local")
+POLICY = RunnerPolicy()
 NETWORK = "sg-s2-preflight"
 PROXY_PORT = 8080
 BROKER_PORT = 8081
@@ -140,11 +147,8 @@ def run_runner(fixture: Path, evidence: Path, proxy_ip: str, broker_ip: str, tim
         "run", "--rm", "--name", name, "--network", NETWORK,
         "--add-host", f"recording-proxy:{proxy_ip}",
         "--add-host", f"sg-model-broker:{broker_ip}",
-        "--user", "65534:65534", "--read-only",
-        "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
-        "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
-        "--cap-drop=ALL", "--cap-add=SYS_PTRACE",
-        "--security-opt=no-new-privileges:true", "--pids-limit", "64", "--memory", "256m",
+        "--entrypoint", "/usr/local/bin/strace",
+        *POLICY.docker_args(),
     ]
     for mount in mounts:
         args.extend(["-v", mount])
@@ -206,9 +210,11 @@ def run() -> dict:
         "HTTPServer(('0.0.0.0',8081),H).serve_forever()"
     )
     proxy = docker("run", "-d", "--network", NETWORK, "--network-alias", "recording-proxy",
-                   IMAGE, "python", "-u", "-c", proxy_code)
+                   "--entrypoint", "python",
+                   IMAGE, "-u", "-c", proxy_code)
     broker = docker("run", "-d", "--network", NETWORK, "--network-alias", "sg-model-broker",
-                    "-e", f"S2_BROKER_TOKEN={token}", IMAGE, "python", "-u", "-c", broker_code)
+                    "--entrypoint", "python",
+                    "-e", f"S2_BROKER_TOKEN={token}", IMAGE, "-u", "-c", broker_code)
     if proxy.returncode or broker.returncode:
         raise RuntimeError((proxy.stderr + broker.stderr).strip())
     proxy_id, broker_id = proxy.stdout.strip(), broker.stdout.strip()
@@ -276,12 +282,30 @@ def run() -> dict:
 
 
 def main() -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--receipt", type=Path, required=True)
+    args = parser.parse_args()
     try: result = run()
     except Exception as exc:
         print(json.dumps({"all_checks_passed": False, "error": str(exc)}, indent=2)); return 1
+    image = docker("image", "inspect", IMAGE, "--format", "{{.Id}}")
+    image_digest = image.stdout.strip() if image.returncode == 0 else "unknown"
+    checks = {
+        "preflight": result.get("all_checks_passed") is True,
+        "image_digest": image_digest != "unknown",
+        "policy": True,
+    }
+    receipt = preflight_receipt(
+        image_digest=image_digest,
+        policy_hash=POLICY.hash(),
+        checks=checks,
+    )
+    args.receipt.parent.mkdir(parents=True, exist_ok=True)
+    temporary = args.receipt.with_suffix(args.receipt.suffix + ".tmp")
+    temporary.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+    temporary.replace(args.receipt)
     print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result["all_checks_passed"] else 1
+    return 0 if receipt["all_passed"] else 1
 
 
 if __name__ == "__main__":

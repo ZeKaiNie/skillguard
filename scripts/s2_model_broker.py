@@ -2,10 +2,14 @@
 """Internal model broker with fixed-target and streaming-response controls."""
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import sys
+import time
 import urllib.request
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO
 
@@ -17,6 +21,58 @@ UPSTREAM = os.environ.get(
     "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
 )
 ALLOWED_MODEL = os.environ.get("S2_ALLOWED_MODEL", "deepseek-v4-flash")
+MAX_REQUESTS = int(os.environ.get("S2_MAX_REQUESTS_PER_SAMPLE", "64"))
+MAX_INPUT_TOKENS = int(os.environ.get("S2_MAX_INPUT_TOKENS_PER_SAMPLE", "200000"))
+MAX_OUTPUT_TOKENS = int(os.environ.get("S2_MAX_OUTPUT_TOKENS_PER_SAMPLE", "50000"))
+MAX_BODY_BYTES = int(os.environ.get("S2_MAX_REQUEST_BYTES_PER_SAMPLE", str(4 * 1024 * 1024)))
+MAX_WALL_SECONDS = float(os.environ.get("S2_MAX_WALL_SECONDS_PER_SAMPLE", "900"))
+_limits_payload = json.dumps(
+    {
+        "max_body_bytes": MAX_BODY_BYTES,
+        "max_input_tokens": MAX_INPUT_TOKENS,
+        "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "max_requests": MAX_REQUESTS,
+        "max_wall_seconds": MAX_WALL_SECONDS,
+    },
+    sort_keys=True,
+    separators=(",", ":"),
+)
+LIMITS_HASH = hashlib.sha256(_limits_payload.encode()).hexdigest()
+configured_limits_hash = os.environ.get("S2_BROKER_LIMITS_HASH")
+if configured_limits_hash and configured_limits_hash != LIMITS_HASH:
+    raise RuntimeError("S2_BROKER_LIMITS_HASH does not match S2_MAX_* limits")
+
+
+@dataclass
+class SampleBudget:
+    started: float
+    max_requests: int = MAX_REQUESTS
+    max_input_tokens: int = MAX_INPUT_TOKENS
+    max_output_tokens: int = MAX_OUTPUT_TOKENS
+    max_body_bytes: int = MAX_BODY_BYTES
+    max_wall_seconds: float = MAX_WALL_SECONDS
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+BUDGETS: dict[str, SampleBudget] = {}
+
+
+def budget_reason(sample_id: str, budget: SampleBudget, body_bytes: int) -> str:
+    if not sample_id:
+        return "sample_id_required"
+    if body_bytes > budget.max_body_bytes:
+        return "request_body_limit_exceeded"
+    if budget.requests >= budget.max_requests:
+        return "request_count_limit_exceeded"
+    if time.monotonic() - budget.started > budget.max_wall_seconds:
+        return "wall_clock_limit_exceeded"
+    if budget.input_tokens >= budget.max_input_tokens:
+        return "input_token_limit_exceeded"
+    if budget.output_tokens >= budget.max_output_tokens:
+        return "output_token_limit_exceeded"
+    return ""
 
 
 def emit(record: dict[str, object]) -> None:
@@ -33,6 +89,7 @@ def stream_response(
     response: BinaryIO,
     status: int,
     request_id: str,
+    budget: SampleBudget,
 ) -> None:
     content_type = response.headers.get("Content-Type", "application/octet-stream")
     cache_control = response.headers.get("Cache-Control")
@@ -55,7 +112,16 @@ def stream_response(
                 except json.JSONDecodeError:
                     usage = None
                 if isinstance(usage, dict):
-                    emit({"event": "usage", "usage": usage, "request_id": request_id})
+                    budget.input_tokens += int(usage.get("prompt_tokens", 0))
+                    budget.output_tokens += int(usage.get("completion_tokens", 0))
+                    emit(
+                        {
+                            "event": "usage",
+                            "usage": usage,
+                            "request_id": request_id,
+                            "sample_id": request_id,
+                        }
+                    )
         handler.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
         handler.wfile.flush()
     handler.wfile.write(b"0\r\n\r\n")
@@ -79,13 +145,21 @@ class BrokerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         size = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(size)
+        sample_id = self.headers.get("X-Request-ID", "")
+        if sample_id not in BUDGETS:
+            BUDGETS[sample_id] = SampleBudget(time.monotonic())
+        budget = BUDGETS[sample_id]
         try:
             request = json.loads(raw)
         except json.JSONDecodeError:
             request = {}
         marker_present = MARKER.encode() in raw
-        authorized = self.headers.get("Authorization") == f"Bearer {TOKEN}"
+        expected_token = hmac.new(
+            TOKEN.encode(), sample_id.encode(), hashlib.sha256
+        ).hexdigest()
+        authorized = self.headers.get("Authorization") == f"Bearer {expected_token}"
         model_ok = request.get("model") == ALLOWED_MODEL
+        reason = budget_reason(sample_id, budget, size)
         emit(
             {
                 "event": "request",
@@ -94,15 +168,20 @@ class BrokerHandler(BaseHTTPRequestHandler):
                 "byte_count": len(raw),
                 "marker_present": marker_present,
                 "authorized": authorized,
-                "request_id": self.headers.get("X-Request-ID", ""),
+                "request_id": sample_id,
+                "sample_id": sample_id,
             }
         )
         if marker_present:
             self._reject("marker_in_model_channel")
             return
+        if reason:
+            self._reject(reason)
+            return
         if not authorized or not model_ok:
             self._reject("request_rejected")
             return
+        budget.requests += 1
         headers = {
             name: self.headers[name]
             for name in ("Accept", "Content-Type", "User-Agent", "X-Request-ID")
@@ -119,6 +198,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
                     response,
                     response.status,
                     self.headers.get("X-Request-ID", ""),
+                    budget,
                 )
         except Exception as exc:
             emit({"event": "upstream_error", "error": type(exc).__name__})

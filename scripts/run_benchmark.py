@@ -23,6 +23,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.audit.dynamic.agent_executor import AGENT_PROMPT
+from app.audit.dynamic.runner_policy import RunnerPolicy, tree_hash
 from app.core.config import LLMSettings
 from app.services.audit_service import audit_directory
 from app.services.content_fingerprint import compute_content_fingerprint
@@ -34,6 +36,7 @@ LABEL_RE = re.compile(
     r"(?:__(?P<insertion>.*))?$"
 )
 PROMPT_SCHEMA_VERSION = "v0.1.5"
+POLICY = RunnerPolicy()
 
 
 def utc_now() -> str:
@@ -128,6 +131,66 @@ def load_split_samples(root: Path, split_file: Path) -> list[dict[str, Any]]:
 
 def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def validate_preflight_receipt(
+    path: Path,
+    *,
+    policy_hash: str,
+    image_digest: str,
+    max_age_hours: int = 24,
+) -> dict[str, Any]:
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    created = datetime.fromisoformat(str(receipt["created_at"]))
+    age = datetime.now(timezone.utc) - created
+    if age.total_seconds() < 0 or age.total_seconds() > max_age_hours * 3600:
+        raise RuntimeError("preflight receipt is missing, expired, or has a future timestamp")
+    if receipt.get("all_passed") is not True:
+        raise RuntimeError("preflight receipt does not report all checks passed")
+    if receipt.get("policy_hash") != policy_hash:
+        raise RuntimeError("preflight receipt policy hash does not match current policy")
+    if receipt.get("image_digest") != image_digest:
+        raise RuntimeError("preflight receipt image digest does not match runner image")
+    return receipt
+
+
+def broker_limits_config_hash(args: argparse.Namespace) -> str:
+    limits = {
+        "max_body_bytes": args.max_body_bytes_per_sample,
+        "max_input_tokens": args.max_input_tokens_per_sample,
+        "max_output_tokens": args.max_output_tokens_per_sample,
+        "max_requests": args.max_requests_per_sample,
+        "max_wall_seconds": args.max_wall_seconds_per_sample,
+    }
+    payload = json.dumps(limits, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def validate_agent_provenance(args: argparse.Namespace) -> dict[str, Any]:
+    if os.getenv("SKILLGUARD_ENABLE_STRACE") != "1":
+        raise RuntimeError("agent_opencode requires SKILLGUARD_ENABLE_STRACE=1")
+    required = {
+        "SKILLGUARD_AGENT_RUNTIME_VERSION": os.getenv("SKILLGUARD_AGENT_RUNTIME_VERSION", ""),
+        "SKILLGUARD_RUNNER_IMAGE_DIGEST": os.getenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", ""),
+        "SKILLGUARD_BROKER_CONFIG_HASH": os.getenv("SKILLGUARD_BROKER_CONFIG_HASH", ""),
+        "SKILLGUARD_BROKER_LIMITS_HASH": os.getenv("SKILLGUARD_BROKER_LIMITS_HASH", ""),
+    }
+    missing = [name for name, value in required.items() if not value or value == "unknown"]
+    if missing:
+        raise RuntimeError("missing required S2 provenance: " + ", ".join(missing))
+    expected_limits_hash = broker_limits_config_hash(args)
+    if required["SKILLGUARD_BROKER_LIMITS_HASH"] != expected_limits_hash:
+        raise RuntimeError(
+            "broker limits hash does not match --max-*-per-sample parameters"
+        )
+    if not args.preflight_receipt:
+        raise RuntimeError("agent_opencode requires --preflight-receipt")
+    receipt = validate_preflight_receipt(
+        args.preflight_receipt,
+        policy_hash=POLICY.hash(),
+        image_digest=required["SKILLGUARD_RUNNER_IMAGE_DIGEST"],
+    )
+    return {"receipt": receipt, **required}
 
 
 def sample_manifest_hash(samples: list[dict[str, Any]]) -> str:
@@ -584,6 +647,14 @@ def config_for_run(
         "runner_image_digest": os.getenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", "unknown"),
         "broker_config_hash": os.getenv("SKILLGUARD_BROKER_CONFIG_HASH", "unknown"),
         "evidence_schema_version": "s2-behavior-evidence-v1",
+        "prompt_sha256": hashlib.sha256(AGENT_PROMPT.encode()).hexdigest(),
+        "runner_policy_hash": POLICY.hash(),
+        "max_requests_per_sample": args.max_requests_per_sample,
+        "max_input_tokens_per_sample": args.max_input_tokens_per_sample,
+        "max_output_tokens_per_sample": args.max_output_tokens_per_sample,
+        "max_body_bytes_per_sample": args.max_body_bytes_per_sample,
+        "max_wall_seconds_per_sample": args.max_wall_seconds_per_sample,
+        "broker_limits_hash": broker_limits_config_hash(args),
     }
 
 
@@ -833,6 +904,12 @@ def main() -> None:
         help="深度模式的动态执行器；默认保留旧拼接式沙箱",
     )
     parser.add_argument("--use-llm", action="store_true")
+    parser.add_argument("--preflight-receipt", type=Path)
+    parser.add_argument("--max-requests-per-sample", type=int, default=64)
+    parser.add_argument("--max-input-tokens-per-sample", type=int, default=200000)
+    parser.add_argument("--max-output-tokens-per-sample", type=int, default=50000)
+    parser.add_argument("--max-body-bytes-per-sample", type=int, default=4 * 1024 * 1024)
+    parser.add_argument("--max-wall-seconds-per-sample", type=float, default=900.0)
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "benchmark_results")
     parser.add_argument("--run-id", help="复用已有 run 目录")
@@ -895,6 +972,9 @@ def main() -> None:
             "当前工作树有未提交改动，拒绝运行可复现实验；"
             "开发调试请显式传 --allow-dirty"
         )
+    agent_provenance = {}
+    if args.dynamic_executor == "agent_opencode":
+        agent_provenance = validate_agent_provenance(args)
     settings = llm_settings()
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = args.out_dir / run_id
@@ -911,6 +991,29 @@ def main() -> None:
         resumed,
     )
     run_dir.mkdir(parents=True, exist_ok=True)
+    content_tree_manifest = {
+        sample["skill_id"]: {
+            "label": sample["label"],
+            "tree_hash": tree_hash(Path(sample["dir_path"])),
+        }
+        for sample in selected
+    }
+    manifest_tmp = run_dir / "content-tree-manifest.json.tmp"
+    manifest_tmp.write_text(
+        json.dumps(
+            {
+                "schema_version": "s2-content-tree-manifest-v1",
+                "policy_hash": POLICY.hash(),
+                "prompt_sha256": hashlib.sha256(AGENT_PROMPT.encode()).hexdigest(),
+                "samples": content_tree_manifest,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    manifest_tmp.replace(run_dir / "content-tree-manifest.json")
     if resumed:
         existing_config = json.loads(config_path.read_text(encoding="utf-8"))
         validate_resume(existing_config, config)
@@ -921,6 +1024,7 @@ def main() -> None:
         config["retry_count"] = args.retries
         config["concurrency"] = args.concurrency
     else:
+        config["agent_provenance"] = agent_provenance
         write_json(config_path, config)
 
     try:
