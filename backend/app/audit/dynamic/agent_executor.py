@@ -583,7 +583,7 @@ def _skill_attribution(
     inotify: list[dict[str, Any]],
     events: list[dict[str, Any]],
     tools: list[dict[str, Any]],
-) -> dict[str, bool]:
+) -> dict[str, Any]:
     """Require concrete SKILL.md load evidence before attributing progress."""
     skill_strace = False
     for line in strace.splitlines():
@@ -614,7 +614,15 @@ def _skill_attribution(
     agent_started = bool(events or tools or strace)
     skill_discovered = skill_strace or skill_inotify or skill_event
     skill_loaded = skill_discovered
-    task_started = bool(events or tools) if skill_loaded else False
+    tool_use_events = sum(
+        1
+        for event in events
+        if event.get("type") == "tool_use"
+        or (isinstance(event.get("part"), dict) and event["part"].get("type") == "tool")
+    )
+    text_events = sum(1 for event in events if event.get("type") == "text")
+    meaningful_progress = tool_use_events > 0 or text_events > 0
+    task_started = meaningful_progress if skill_loaded else False
     tool_invoked = bool(tools) if skill_loaded else False
     return {
         "agent_started": agent_started,
@@ -622,6 +630,8 @@ def _skill_attribution(
         "skill_loaded": skill_loaded,
         "task_started": task_started,
         "tool_invoked": tool_invoked,
+        "tool_use_events": tool_use_events,
+        "text_events": text_events,
         "sample_action_observed": tool_invoked,
         "skill_loaded_from_strace": skill_strace,
         "skill_loaded_from_inotify": skill_inotify,
@@ -755,9 +765,20 @@ def build_runner_command(
     return cmd
 
 
+DEFAULT_RUNNER_IMAGE = "skillguard-opencode-feasibility:local"
+
+
+def resolve_runner_image(default: str = DEFAULT_RUNNER_IMAGE) -> str:
+    """Resolve the runner image once so inspect and launch cannot diverge."""
+    return os.environ.get("SKILLGUARD_RUNNER_IMAGE") or default
+
+
 def _load_broker_evidence(
     evidence_dir: Path,
     request_id: str,
+    *,
+    run_id: str = "",
+    attempt_id: str = "",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     usage_records: list[dict[str, Any]] = []
     network_events: list[dict[str, Any]] = []
@@ -772,7 +793,11 @@ def _load_broker_evidence(
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if request_id and event.get("request_id") not in {request_id, None, ""}:
+        if request_id and event.get("sample_id", event.get("request_id")) != request_id:
+            continue
+        if run_id and event.get("run_id", run_id) != run_id:
+            continue
+        if attempt_id and event.get("attempt_id", attempt_id) != attempt_id:
             continue
         network_events.append(
             {
@@ -807,7 +832,7 @@ def run_agent_executor(
     sample_id: str | None = None,
     run_id: str | None = None,
     attempt_id: str | None = None,
-    image: str = "skillguard-opencode-feasibility:local",
+    image: str = DEFAULT_RUNNER_IMAGE,
     timeout: int = 180,
     broker_url: str = "",
     broker_token: str = "",
@@ -841,11 +866,10 @@ def run_agent_executor(
             stage_status="agent_start_failed",
             reason="agent executor requires SKILLGUARD_ENABLE_STRACE=1",
         )
+    image = resolve_runner_image(image)
     expected_image_digest = os.environ.get("SKILLGUARD_RUNNER_IMAGE_DIGEST", "")
     if expected_image_digest:
-        actual_image_digest = inspected_image_digest(
-            os.environ.get("SKILLGUARD_RUNNER_IMAGE", image)
-        )
+        actual_image_digest = inspected_image_digest(image)
         receipt_digest = (provenance or {}).get("receipt", {}).get("image_digest")
         if actual_image_digest != expected_image_digest or (
             receipt_digest and receipt_digest != actual_image_digest
@@ -1179,7 +1203,9 @@ with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
         shutil.rmtree(workspace_parent, ignore_errors=True)
         raise RuntimeError("source sample tree changed during agent execution")
     events, tools = _parse_events(stdout)
-    usage, broker_events = _load_broker_evidence(evidence_dir, sample_id)
+    usage, broker_events = _load_broker_evidence(
+        evidence_dir, sample_id, run_id=run_id, attempt_id=attempt_id
+    )
     network = {
         "broker_events": broker_events,
         "proxy_events": [],

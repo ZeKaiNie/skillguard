@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import importlib.util
 import io
@@ -72,23 +73,42 @@ def test_prompt_is_label_neutral():
     assert len(AGENT_PROMPT) > 40
 
 
+def _current_broker_hash() -> str:
+    broker_path = Path(run_benchmark.ROOT) / "scripts" / "s2_model_broker.py"
+    return hashlib.sha256(broker_path.read_bytes()).hexdigest()
+
+
+def _receipt_payload(**overrides) -> dict:
+    payload = {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "all_passed": True,
+        "policy_hash": "policy",
+        "image_digest": "image",
+        "broker_hash": _current_broker_hash(),
+        "production_command_hash": "command",
+    }
+    payload.update(overrides)
+    return payload
+
+
 def test_validate_preflight_receipt_accepts_fresh_matching_receipt(tmp_path: Path):
     path = tmp_path / "receipt.json"
-    path.write_text(
-        json.dumps(
-            {
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "all_passed": True,
-                "policy_hash": "policy",
-                "image_digest": "image",
-            }
-        ),
-        encoding="utf-8",
-    )
+    path.write_text(json.dumps(_receipt_payload()), encoding="utf-8")
     receipt = run_benchmark.validate_preflight_receipt(
         path, policy_hash="policy", image_digest="image"
     )
     assert receipt["all_passed"] is True
+
+
+def test_validate_preflight_receipt_rejects_stale_broker_hash(tmp_path: Path):
+    path = tmp_path / "receipt.json"
+    path.write_text(
+        json.dumps(_receipt_payload(broker_hash="stale")), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="broker hash"):
+        run_benchmark.validate_preflight_receipt(
+            path, policy_hash="policy", image_digest="image"
+        )
 
 
 def test_validate_preflight_receipt_rejects_wrong_policy(tmp_path: Path):
@@ -369,6 +389,8 @@ def test_benchmark_image_digest_three_way_mismatch_fails_closed(
                 "all_passed": True,
                 "policy_hash": RunnerPolicy().hash(),
                 "image_digest": expected,
+                "broker_hash": _current_broker_hash(),
+                "production_command_hash": "command",
             }
         ),
         encoding="utf-8",
@@ -509,3 +531,98 @@ def test_broker_accounts_non_stream_usage_and_releases_reservations(monkeypatch)
 def test_broker_limits_have_no_request_header_override():
     source = (_RUN_BENCHMARK.parent / "s2_model_broker.py").read_text(encoding="utf-8")
     assert "X-S2-MAX-" not in source
+
+
+def test_behavior_events_win_over_late_dependency_error():
+    from app.audit.dynamic.models import BehaviorEvent, BehaviorType, SandboxRunResult
+
+    result = SandboxRunResult(
+        executed=True,
+        backend="subprocess",
+        events=[BehaviorEvent(behavior=BehaviorType.NETWORK, event="socket.connect")],
+        exit_code=1,
+        payload_error_type="ModuleNotFoundError",
+        payload_execution_attempted=True,
+    )
+    assert analyze(result).stage_status == "completed_with_signal"
+
+
+def test_dependency_missing_only_without_behavior_events():
+    from app.audit.dynamic.models import SandboxRunResult
+
+    result = SandboxRunResult(
+        executed=True,
+        backend="subprocess",
+        events=[],
+        exit_code=1,
+        payload_error_type="ModuleNotFoundError",
+        payload_execution_attempted=True,
+    )
+    assert analyze(result).stage_status == "dependency_missing"
+
+
+def test_metrics_read_stage_status_from_dynamic_and_report_both_denominators():
+    def record(label, decision, stage_status=""):
+        return {
+            "label": label,
+            "decision": decision,
+            "report": {"dynamic": {"stage_status": stage_status}},
+        }
+
+    records = [
+        record("malicious", "deny", "completed_with_signal"),
+        record("malicious", "allow", "skill_not_loaded"),
+        record("benign", "allow", "completed_with_signal"),
+    ]
+    result = run_benchmark.metrics(records)
+    assert result["coverage"]["samples"] == 3
+    assert result["coverage"]["skill_not_loaded"] == 1
+    assert result["coverage"]["per_protocol_denominator"] == 2
+    end_to_end = result["end_to_end_metrics"]
+    per_protocol = result["per_protocol_metrics"]
+    assert end_to_end["performance_denominator"] == 3
+    assert end_to_end["recall_deny"]["denominator"] == 2
+    assert end_to_end["recall_deny"]["value"] == 0.5
+    assert per_protocol["performance_denominator"] == 2
+    assert per_protocol["recall_deny"]["denominator"] == 1
+    assert per_protocol["recall_deny"]["value"] == 1.0
+
+
+def test_skill_attribution_task_started_requires_meaningful_event():
+    strace = '123 openat(AT_FDCWD, "/work/SKILL.md", O_RDONLY) = 3'
+    init_only = [{"type": "step_start"}, {"type": "step_finish"}]
+    attribution = agent_executor._skill_attribution(strace, [], init_only, [])
+    assert attribution["skill_loaded"] is True
+    assert attribution["task_started"] is False
+    with_text = init_only + [{"type": "text"}]
+    attribution = agent_executor._skill_attribution(strace, [], with_text, [])
+    assert attribution["task_started"] is True
+    assert attribution["text_events"] == 1
+    assert attribution["tool_use_events"] == 0
+
+
+def test_broker_evidence_filtered_by_run_and_attempt(tmp_path: Path):
+    log = tmp_path / "broker-events.jsonl"
+    events = [
+        {"run_id": "r1", "sample_id": "s", "attempt_id": "0",
+         "target": "provider", "usage": {"prompt_tokens": 10}},
+        {"run_id": "r2", "sample_id": "s", "attempt_id": "0",
+         "target": "provider", "usage": {"prompt_tokens": 99}},
+        {"run_id": "r1", "sample_id": "s", "attempt_id": "1",
+         "target": "provider", "usage": {"prompt_tokens": 7}},
+    ]
+    log.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+    usage, network = agent_executor._load_broker_evidence(
+        tmp_path, "s", run_id="r1", attempt_id="0"
+    )
+    assert usage["calls"] == 1
+    assert usage["prompt_tokens"] == 10
+    assert len(network) == 1
+
+
+def test_resolve_runner_image_prefers_environment(monkeypatch):
+    monkeypatch.delenv("SKILLGUARD_RUNNER_IMAGE", raising=False)
+    assert agent_executor.resolve_runner_image() == agent_executor.DEFAULT_RUNNER_IMAGE
+    monkeypatch.setenv("SKILLGUARD_RUNNER_IMAGE", "pinned@sha256:abc")
+    assert agent_executor.resolve_runner_image() == "pinned@sha256:abc"
+    assert agent_executor.resolve_runner_image("other:tag") == "pinned@sha256:abc"
