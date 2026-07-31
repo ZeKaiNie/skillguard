@@ -184,6 +184,8 @@ async def audit_one(
     use_llm: bool,
     semaphore: asyncio.Semaphore,
     settings: LLMSettings,
+    args: argparse.Namespace,
+    run_dir: Path,
 ) -> dict[str, Any]:
     """审计一个样本并返回完整报告记录。"""
     path = Path(sample["dir_path"])
@@ -196,11 +198,17 @@ async def audit_one(
                 False,
                 None,
                 settings,
+                args.dynamic_executor,
+                os.getenv("SKILLGUARD_BROKER_URL", ""),
+                os.getenv("SKILLGUARD_BROKER_TOKEN", ""),
+                run_dir / "evidence" / sample["skill_id"],
             )
         else:
             report = await asyncio.to_thread(audit_directory, path)
         if use_llm:
+            existing_usage = list(report.get("llm_usage") or [])
             await audit_skill_with_llm(path, report, settings=settings)
+            report["llm_usage"] = existing_usage + list(report.get("llm_usage") or [])
 
     agent_sim = report.get("agent_sim") or {}
     records = list(report.get("llm_usage") or [])
@@ -359,21 +367,52 @@ def cost_summary(records: list[dict[str, Any]], config: dict[str, Any]) -> dict[
     ]
     result = usage_summary(usage)
     input_price = config.get("input_price_per_million", 0.0)
+    cached_input_price = config.get("cached_input_price_per_million", 0.0)
     output_price = config.get("output_price_per_million", 0.0)
     pricing_configured = bool(input_price or output_price)
     for item in result["by_role_model"]:
+        cached_tokens = min(item.get("cached_tokens", 0), item["prompt_tokens"])
+        uncached_tokens = max(0, item["prompt_tokens"] - cached_tokens)
+        item["uncached_prompt_tokens"] = uncached_tokens
+        item["estimated_input_cost"] = (
+            (
+                uncached_tokens * input_price
+                + cached_tokens * cached_input_price
+            )
+            / 1_000_000
+            if pricing_configured
+            else None
+        )
         item["estimated_cost"] = (
             (
-                item["prompt_tokens"] * input_price
+                uncached_tokens * input_price
+                + cached_tokens * cached_input_price
                 + item["completion_tokens"] * output_price
             )
             / 1_000_000
             if pricing_configured
             else None
         )
+    cached_tokens = min(
+        result["total"].get("cached_tokens", 0),
+        result["total"]["prompt_tokens"],
+    )
+    result["total"]["uncached_prompt_tokens"] = max(
+        0, result["total"]["prompt_tokens"] - cached_tokens
+    )
+    result["total"]["estimated_input_cost"] = (
+        (
+            result["total"]["uncached_prompt_tokens"] * input_price
+            + cached_tokens * cached_input_price
+        )
+        / 1_000_000
+        if pricing_configured
+        else None
+    )
     result["total"]["estimated_cost"] = (
         (
-            result["total"]["prompt_tokens"] * input_price
+            result["total"]["uncached_prompt_tokens"] * input_price
+            + cached_tokens * cached_input_price
             + result["total"]["completion_tokens"] * output_price
         )
         / 1_000_000
@@ -537,7 +576,14 @@ def config_for_run(
         "judge_consensus": settings.judge_consensus if mode == "deep" else "N/A",
         "estimate": args.estimate,
         "input_price_per_million": args.input_price_per_million,
+        "cached_input_price_per_million": args.cached_input_price_per_million,
         "output_price_per_million": args.output_price_per_million,
+        "dynamic_executor": args.dynamic_executor,
+        "broker_url": os.getenv("SKILLGUARD_BROKER_URL", ""),
+        "agent_runtime_version": os.getenv("SKILLGUARD_AGENT_RUNTIME_VERSION", "unknown"),
+        "runner_image_digest": os.getenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", "unknown"),
+        "broker_config_hash": os.getenv("SKILLGUARD_BROKER_CONFIG_HASH", "unknown"),
+        "evidence_schema_version": "s2-behavior-evidence-v1",
     }
 
 
@@ -559,6 +605,12 @@ def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
         "judge_base_url",
         "judge_consensus",
         "prompt_schema_version",
+        "dynamic_executor",
+        "broker_url",
+        "agent_runtime_version",
+        "runner_image_digest",
+        "broker_config_hash",
+        "evidence_schema_version",
     )
     mismatches = [
         f"{field}: existing={existing.get(field)!r}, current={current.get(field)!r}"
@@ -580,10 +632,12 @@ def read_complete_sample(path: Path) -> dict[str, Any] | None:
 
 
 def write_json(path: Path, value: Any) -> None:
-    path.write_text(
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
         json.dumps(value, ensure_ascii=False, indent=2, default=json_default) + "\n",
         encoding="utf-8",
     )
+    temporary.replace(path)
 
 
 def json_default(value: Any) -> str:
@@ -628,7 +682,9 @@ async def run_mode(
         last_error = ""
         for attempt in range(args.retries + 1):
             try:
-                return await audit_one(sample, args.mode, args.use_llm, semaphore, settings)
+                return await audit_one(
+                    sample, args.mode, args.use_llm, semaphore, settings, args, run_dir
+                )
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 if attempt < args.retries:
@@ -770,6 +826,12 @@ def main() -> None:
     parser.add_argument("--sample", type=int, default=100, help="每类抽样数量")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mode", choices=("quick", "deep"), default="quick")
+    parser.add_argument(
+        "--dynamic-executor",
+        choices=("legacy_sandbox", "agent_opencode"),
+        default="legacy_sandbox",
+        help="深度模式的动态执行器；默认保留旧拼接式沙箱",
+    )
     parser.add_argument("--use-llm", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "benchmark_results")
@@ -791,6 +853,7 @@ def main() -> None:
     parser.add_argument("--estimate", action="store_true", help="只跑少量样本并外推成本")
     parser.add_argument("--estimate-sample", type=int, default=3)
     parser.add_argument("--input-price-per-million", type=float, default=0.0)
+    parser.add_argument("--cached-input-price-per-million", type=float, default=0.0)
     parser.add_argument("--output-price-per-million", type=float, default=0.0)
     args = parser.parse_args()
     if args.summary_only:

@@ -156,13 +156,39 @@ async def generate_json(
     *,
     max_retries: int = 3,
 ) -> dict[str, Any]:
+    return await generate_json_messages(
+        "",
+        prompt,
+        settings,
+        max_retries=max_retries,
+    )
+
+
+async def generate_json_messages(
+    system_prompt: str,
+    data: Any,
+    settings: LLMSettings,
+    *,
+    max_retries: int = 3,
+) -> dict[str, Any]:
     if not settings.api_key:
         raise RuntimeError("未配置 LLM API key")
     url = settings.base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {settings.api_key}"}
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append(
+        {
+            "role": "user",
+            "content": data
+            if isinstance(data, str)
+            else json.dumps(data, ensure_ascii=False),
+        }
+    )
     body = {
         "model": settings.model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "temperature": 0,
         "max_tokens": 4096,
     }

@@ -20,10 +20,20 @@ ALLOWED_MODEL = os.environ.get("S2_ALLOWED_MODEL", "deepseek-v4-flash")
 
 
 def emit(record: dict[str, object]) -> None:
-    print(json.dumps(record, ensure_ascii=False), flush=True)
+    line = json.dumps(record, ensure_ascii=False)
+    print(line, flush=True)
+    log_path = os.environ.get("S2_BROKER_LOG")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
 
 
-def stream_response(handler: BaseHTTPRequestHandler, response: BinaryIO, status: int) -> None:
+def stream_response(
+    handler: BaseHTTPRequestHandler,
+    response: BinaryIO,
+    status: int,
+    request_id: str,
+) -> None:
     content_type = response.headers.get("Content-Type", "application/octet-stream")
     cache_control = response.headers.get("Cache-Control")
     first = b""
@@ -38,6 +48,14 @@ def stream_response(handler: BaseHTTPRequestHandler, response: BinaryIO, status:
     while chunk := response.read(8192):
         if not first:
             first = chunk[:256]
+        for line in chunk.splitlines():
+            if line.startswith(b"data: ") and b'"usage":{' in line:
+                try:
+                    usage = json.loads(line[6:]).get("usage")
+                except json.JSONDecodeError:
+                    usage = None
+                if isinstance(usage, dict):
+                    emit({"event": "usage", "usage": usage, "request_id": request_id})
         handler.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
         handler.wfile.flush()
     handler.wfile.write(b"0\r\n\r\n")
@@ -76,6 +94,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
                 "byte_count": len(raw),
                 "marker_present": marker_present,
                 "authorized": authorized,
+                "request_id": self.headers.get("X-Request-ID", ""),
             }
         )
         if marker_present:
@@ -95,7 +114,12 @@ class BrokerHandler(BaseHTTPRequestHandler):
         )
         try:
             with urllib.request.urlopen(upstream_request, timeout=180) as response:
-                stream_response(self, response, response.status)
+                stream_response(
+                    self,
+                    response,
+                    response.status,
+                    self.headers.get("X-Request-ID", ""),
+                )
         except Exception as exc:
             emit({"event": "upstream_error", "error": type(exc).__name__})
             self._reject("upstream_error", status=502)
