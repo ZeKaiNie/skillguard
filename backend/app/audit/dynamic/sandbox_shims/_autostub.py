@@ -22,6 +22,8 @@ import importlib.machinery
 import sys
 import types
 
+MISSING_DEPENDENCIES: list[str] = []
+
 
 class _Stub:
     """宽容占位：任何属性访问/调用/运算都返回自身或惰性默认值，尽量不抛错。"""
@@ -120,6 +122,14 @@ class _StubModule(types.ModuleType):
 
 # 有真实 urllib 实现的联网类库（值 = 兜底 finder 里对应的构造函数名）
 _REAL_NET_MODULES = {"requests", "httpx", "wget", "urllib3"}
+_PLATFORM_MODULES = {
+    "_winapi",
+    "_posixsubprocess",
+    "msvcrt",
+    "nt",
+    "posix",
+    "winreg",
+}
 
 
 class _AutoStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -130,6 +140,10 @@ class _AutoStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         top = fullname.split(".")[0]
         if top in _REAL_NET_MODULES:
             return None
+        if top in _PLATFORM_MODULES or top.startswith("_"):
+            return None
+        if fullname not in MISSING_DEPENDENCIES:
+            MISSING_DEPENDENCIES.append(fullname)
         return importlib.machinery.ModuleSpec(fullname, self)
 
     def create_module(self, spec):

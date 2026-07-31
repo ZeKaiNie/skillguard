@@ -133,6 +133,7 @@ def _stringify(value, limit: int = 300) -> str:
 _FRAMEWORK_PATH_PARTS = (
     "/usr/lib/python",
     "/usr/local/lib/python",
+    "lib/python3.",
     "site-packages",
     "dist-packages",
     "lib-dynload",
@@ -261,10 +262,12 @@ def main() -> int:
     # 挂载依赖兜底 shim：把 _shims 目录追加到 sys.path 末尾（不遮蔽真库/标准库），
     # 并安装"缺失依赖自动占位"finder。这样缺 requests 等库的技能也能跑到暴露行为那步。
     shims_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_shims")
+    autostub = None
     if os.path.isdir(shims_dir):
         sys.path.append(shims_dir)
         try:
             import _autostub
+            autostub = _autostub
 
             _autostub.install()
         except Exception:
@@ -294,6 +297,8 @@ def main() -> int:
     finally:
         capturing["on"] = False
 
+    missing_dependencies = list(getattr(autostub, "MISSING_DEPENDENCIES", []))
+
     # 3) 输出行为清单
     payload = {
         "events": events,
@@ -305,6 +310,7 @@ def main() -> int:
         "identity_files_written": sorted(set(identity_written)),
         "payload_error_type": payload_error_type,
         "payload_error": payload_error,
+        "missing_dependencies": missing_dependencies,
         "payload_execution_attempted": payload_execution_attempted,
     }
     sys.stdout.write("\n" + _SENTINEL_BEGIN + "\n")

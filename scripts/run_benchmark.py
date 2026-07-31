@@ -23,8 +23,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.audit.dynamic.agent_executor import AGENT_PROMPT
-from app.audit.dynamic.runner_policy import RunnerPolicy, tree_hash
+from app.audit.dynamic.agent_executor import AGENT_PROMPT, resolve_runner_image
+from app.audit.dynamic.runner_policy import (
+    RunnerPolicy,
+    inspected_image_digest,
+    tree_hash,
+)
 from app.core.config import LLMSettings
 from app.services.audit_service import audit_directory
 from app.services.content_fingerprint import compute_content_fingerprint
@@ -151,6 +155,15 @@ def validate_preflight_receipt(
         raise RuntimeError("preflight receipt policy hash does not match current policy")
     if receipt.get("image_digest") != image_digest:
         raise RuntimeError("preflight receipt image digest does not match runner image")
+    current_broker_hash = hashlib.sha256(
+        (ROOT / "scripts" / "s2_model_broker.py").read_bytes()
+    ).hexdigest()
+    if receipt.get("broker_hash") != current_broker_hash:
+        raise RuntimeError(
+            "preflight receipt broker hash does not match current s2_model_broker.py"
+        )
+    if not receipt.get("production_command_hash"):
+        raise RuntimeError("preflight receipt is missing production_command_hash")
     return receipt
 
 
@@ -190,6 +203,9 @@ def validate_agent_provenance(args: argparse.Namespace) -> dict[str, Any]:
         policy_hash=POLICY.hash(),
         image_digest=required["SKILLGUARD_RUNNER_IMAGE_DIGEST"],
     )
+    actual_digest = inspected_image_digest(resolve_runner_image())
+    if actual_digest != required["SKILLGUARD_RUNNER_IMAGE_DIGEST"]:
+        raise RuntimeError("runner image digest does not match inspected Docker image")
     return {"receipt": receipt, **required}
 
 
@@ -249,11 +265,14 @@ async def audit_one(
     settings: LLMSettings,
     args: argparse.Namespace,
     run_dir: Path,
+    attempt_id: str = "0",
 ) -> dict[str, Any]:
     """审计一个样本并返回完整报告记录。"""
     path = Path(sample["dir_path"])
-    started = time.monotonic()
+    queued = time.monotonic()
     async with semaphore:
+        started = time.monotonic()
+        os.environ["SKILLGUARD_ATTEMPT_ID"] = attempt_id
         if mode == "deep":
             report = await asyncio.to_thread(
                 deep_audit_directory,
@@ -288,7 +307,10 @@ async def audit_one(
         "content_hash": compute_content_fingerprint(path)["content_hash"],
         "report": report,
         "error": None,
-        "elapsed_sec": round(time.monotonic() - started, 3),
+        "attempt_id": attempt_id,
+        "queue_wait_sec": round(started - queued, 3),
+        "execution_elapsed_sec": round(time.monotonic() - started, 3),
+        "elapsed_sec": round(time.monotonic() - queued, 3),
     }
 
 
@@ -305,7 +327,14 @@ def failed_record(sample: dict[str, Any], mode: str, error: str) -> dict[str, An
     }
 
 
-def metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+def record_stage_status(record: dict[str, Any]) -> str:
+    """Read the dynamic-layer stage status from its real location."""
+    report = record.get("report") or {}
+    dynamic = report.get("dynamic") or {}
+    return str(dynamic.get("stage_status") or "")
+
+
+def decision_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     """以 deny 为恶意检出，保留每个比例的分子和分母。"""
     usable = [record for record in records if record.get("decision") is not None]
     tp = sum(r["label"] == "malicious" and r["decision"] == "deny" for r in usable)
@@ -334,6 +363,8 @@ def metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         else 0.0
     )
     return {
+        "samples": len(records),
+        "performance_denominator": len(usable),
         "confusion_matrix": {"tp": tp, "fn": fn, "fp": fp, "tn": tn},
         "precision": precision,
         "recall_deny": recall,
@@ -346,6 +377,39 @@ def metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "warning_recall_review_or_deny": ratio(warning_tp, tp + fn),
         "warning_fpr_review_or_deny": ratio(warning_fp, fp + tn),
     }
+
+
+def metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Report end-to-end results and the per-protocol (skill_loaded) subset.
+
+    ``end_to_end_metrics`` keeps every sample in the denominator and is the
+    primary result. ``per_protocol_metrics`` drops samples where the agent never
+    loaded the target skill and is a secondary, coverage-conditioned result.
+    """
+    skill_not_loaded = [
+        record
+        for record in records
+        if record_stage_status(record) == "skill_not_loaded"
+    ]
+    per_protocol = [record for record in records if record not in skill_not_loaded]
+    return {
+        "coverage": {
+            "samples": len(records),
+            "skill_not_loaded": len(skill_not_loaded),
+            "per_protocol_denominator": len(per_protocol),
+        },
+        "end_to_end_metrics": decision_metrics(records),
+        "per_protocol_metrics": decision_metrics(per_protocol),
+    }
+
+
+def per_protocol_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop samples where the agent never loaded the target skill."""
+    return [
+        record
+        for record in records
+        if record_stage_status(record) != "skill_not_loaded"
+    ]
 
 
 def bucket_metrics(records: list[dict[str, Any]], field: str) -> dict[str, Any]:
@@ -512,38 +576,50 @@ def markdown(result: dict[str, Any]) -> str:
         f"- 良性样本：`{result['sample_counts']['benign']}`",
         "",
         "## 总体指标",
-        "",
-        "| 指标 | 数值 | 分子/分母 |",
-        "|---|---:|---:|",
     ]
-    for key in (
-        "precision",
-        "recall_deny",
-        "f1",
-        "fpr",
-        "warning_recall_review_or_deny",
-        "warning_fpr_review_or_deny",
+    for scope, title in (
+        ("end_to_end_metrics", "End-to-end（全部样本，主结果）"),
+        ("per_protocol_metrics", "Per-protocol（skill_loaded 子集，次要结果）"),
     ):
-        value = metrics_result[key]
-        lines.append(
-            f"| {key} | {value['value']:.4f} | "
-            f"{value['numerator']}/{value['denominator']} |"
-        )
-    for title, field in (("按攻击向量", "by_vector"), ("按行为标签", "by_behavior")):
+        scoped = metrics_result[scope]
         lines.extend(
             [
                 "",
-                f"## {title}（仅恶意样本）",
+                f"### {title}（分母 {scoped['performance_denominator']}/{scoped['samples']}）",
                 "",
-                "| 分组 | 数量 | deny | review/deny | allow |",
-                "|---|---:|---:|---:|---:|",
+                "| 指标 | 数值 | 分子/分母 |",
+                "|---|---:|---:|",
             ]
         )
-        for bucket, values in result[field].items():
+        for key in (
+            "precision",
+            "recall_deny",
+            "f1",
+            "fpr",
+            "warning_recall_review_or_deny",
+            "warning_fpr_review_or_deny",
+        ):
+            value = scoped[key]
             lines.append(
-                f"| {bucket} | {values['count']} | {values['deny']} | "
-                f"{values['review_or_deny']} | {values['allow']} |"
+                f"| {key} | {value['value']:.4f} | "
+                f"{value['numerator']}/{value['denominator']} |"
             )
+    for title, field in (("按攻击向量", "by_vector"), ("按行为标签", "by_behavior")):
+        for scope, scope_title in (("end_to_end", "end-to-end"), ("per_protocol", "per-protocol")):
+            lines.extend(
+                [
+                    "",
+                    f"## {title}（仅恶意样本，{scope_title}）",
+                    "",
+                    "| 分组 | 数量 | deny | review/deny | allow |",
+                    "|---|---:|---:|---:|---:|",
+                ]
+            )
+            for bucket, values in result[field][scope].items():
+                lines.append(
+                    f"| {bucket} | {values['count']} | {values['deny']} | "
+                    f"{values['review_or_deny']} | {values['allow']} |"
+                )
     lines.extend(
         [
             "",
@@ -644,6 +720,7 @@ def config_for_run(
         "dynamic_executor": args.dynamic_executor,
         "broker_url": os.getenv("SKILLGUARD_BROKER_URL", ""),
         "agent_runtime_version": os.getenv("SKILLGUARD_AGENT_RUNTIME_VERSION", "unknown"),
+        "runner_image": resolve_runner_image(),
         "runner_image_digest": os.getenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", "unknown"),
         "broker_config_hash": os.getenv("SKILLGUARD_BROKER_CONFIG_HASH", "unknown"),
         "evidence_schema_version": "s2-behavior-evidence-v1",
@@ -658,7 +735,37 @@ def config_for_run(
     }
 
 
-def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
+def content_tree_manifest_document(
+    samples: list[dict[str, Any]],
+    *,
+    policy_hash: str,
+    prompt_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "s2-content-tree-manifest-v1",
+        "policy_hash": policy_hash,
+        "prompt_sha256": prompt_sha256,
+        "samples": {
+            sample["skill_id"]: {
+                "label": sample["label"],
+                "tree_hash": tree_hash(Path(sample["dir_path"])),
+            }
+            for sample in samples
+        },
+    }
+
+
+def content_tree_manifest_hash(document: dict[str, Any]) -> str:
+    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def validate_resume(
+    existing: dict[str, Any],
+    current: dict[str, Any],
+    existing_manifest: dict[str, Any],
+    current_manifest: dict[str, Any],
+) -> None:
     fields = (
         "commit_sha",
         "split_file",
@@ -682,6 +789,15 @@ def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
         "runner_image_digest",
         "broker_config_hash",
         "evidence_schema_version",
+        "prompt_sha256",
+        "runner_policy_hash",
+        "broker_limits_hash",
+        "max_requests_per_sample",
+        "max_input_tokens_per_sample",
+        "max_output_tokens_per_sample",
+        "max_body_bytes_per_sample",
+        "max_wall_seconds_per_sample",
+        "content_tree_manifest_sha256",
     )
     mismatches = [
         f"{field}: existing={existing.get(field)!r}, current={current.get(field)!r}"
@@ -690,6 +806,18 @@ def validate_resume(existing: dict[str, Any], current: dict[str, Any]) -> None:
     ]
     if mismatches:
         raise RuntimeError("续跑配置不一致，拒绝混合结果：\n" + "\n".join(mismatches))
+    if existing_manifest != current_manifest:
+        raise RuntimeError(
+            "续跑 content-tree-manifest 不一致，拒绝使用可能已变化的样本"
+        )
+    for field in ("policy_hash", "prompt_sha256"):
+        if existing_manifest.get(field) != current_manifest.get(field):
+            raise RuntimeError(f"续跑 content-tree-manifest {field} 不一致")
+    existing_receipt = existing.get("agent_provenance", {}).get("receipt", {})
+    current_receipt = current.get("agent_provenance", {}).get("receipt", {})
+    for field in ("policy_hash", "image_digest", "all_passed", "created_at"):
+        if existing_receipt.get(field) != current_receipt.get(field):
+            raise RuntimeError(f"续跑 preflight receipt {field} 不一致")
 
 
 def read_complete_sample(path: Path) -> dict[str, Any] | None:
@@ -754,7 +882,14 @@ async def run_mode(
         for attempt in range(args.retries + 1):
             try:
                 return await audit_one(
-                    sample, args.mode, args.use_llm, semaphore, settings, args, run_dir
+                    sample,
+                    args.mode,
+                    args.use_llm,
+                    semaphore,
+                    settings,
+                    args,
+                    run_dir,
+                    attempt_id=str(attempt),
                 )
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
@@ -808,8 +943,14 @@ def build_summary(
         "completed_samples": sum(record.get("complete") is True for record in records),
         "failed_samples": failed,
         "metrics": metrics(records),
-        "by_vector": bucket_metrics(records, "vector"),
-        "by_behavior": bucket_metrics(records, "behavior"),
+        "by_vector": {
+            "end_to_end": bucket_metrics(records, "vector"),
+            "per_protocol": bucket_metrics(per_protocol_records(records), "vector"),
+        },
+        "by_behavior": {
+            "end_to_end": bucket_metrics(records, "behavior"),
+            "per_protocol": bucket_metrics(per_protocol_records(records), "behavior"),
+        },
         "decision_distribution": dict(Counter(record.get("decision") for record in records)),
         **count_evidence(records, config["mode"]),
         "cost": cost_summary(records, config),
@@ -942,6 +1083,8 @@ def main() -> None:
         return
     if args.retries < 0 or args.concurrency < 1:
         parser.error("--retries 不能小于 0，--concurrency 必须至少为 1")
+    if args.dynamic_executor == "agent_opencode" and args.concurrency != 1:
+        parser.error("agent_opencode 只支持 --concurrency 1，避免 attempt 归属互相污染")
 
     malicious = load_samples(args.root, "malware")
     benign = load_samples(args.root, "benign")
@@ -990,33 +1133,22 @@ def main() -> None:
         utc_now(),
         resumed,
     )
+    config["agent_provenance"] = agent_provenance
     run_dir.mkdir(parents=True, exist_ok=True)
-    content_tree_manifest = {
-        sample["skill_id"]: {
-            "label": sample["label"],
-            "tree_hash": tree_hash(Path(sample["dir_path"])),
-        }
-        for sample in selected
-    }
-    manifest_tmp = run_dir / "content-tree-manifest.json.tmp"
-    manifest_tmp.write_text(
-        json.dumps(
-            {
-                "schema_version": "s2-content-tree-manifest-v1",
-                "policy_hash": POLICY.hash(),
-                "prompt_sha256": hashlib.sha256(AGENT_PROMPT.encode()).hexdigest(),
-                "samples": content_tree_manifest,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
+    current_manifest = content_tree_manifest_document(
+        selected,
+        policy_hash=POLICY.hash(),
+        prompt_sha256=hashlib.sha256(AGENT_PROMPT.encode()).hexdigest(),
     )
-    manifest_tmp.replace(run_dir / "content-tree-manifest.json")
+    config["content_tree_manifest_sha256"] = content_tree_manifest_hash(current_manifest)
     if resumed:
         existing_config = json.loads(config_path.read_text(encoding="utf-8"))
-        validate_resume(existing_config, config)
+        manifest_path = run_dir / "content-tree-manifest.json"
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError("续跑缺少有效 content-tree-manifest") from exc
+        validate_resume(existing_config, config, existing_manifest, current_manifest)
         config = existing_config
         config["resumed"] = True
         config["allow_dirty"] = args.allow_dirty
@@ -1024,10 +1156,16 @@ def main() -> None:
         config["retry_count"] = args.retries
         config["concurrency"] = args.concurrency
     else:
-        config["agent_provenance"] = agent_provenance
+        manifest_tmp = run_dir / "content-tree-manifest.json.tmp"
+        manifest_tmp.write_text(
+            json.dumps(current_manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        manifest_tmp.replace(run_dir / "content-tree-manifest.json")
         write_json(config_path, config)
 
     try:
+        os.environ["SKILLGUARD_RUN_ID"] = run_id
         records, retried = asyncio.run(run_mode(args, selected, run_dir, settings))
     except KeyboardInterrupt:
         config["interruptions"] = config.get("interruptions", 0) + 1

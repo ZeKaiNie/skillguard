@@ -101,6 +101,7 @@ def parse_harness_output(
                 data.get("payload_started", False),
             )
         ),
+        "missing_dependencies": list(data.get("missing_dependencies", [])),
         "raw_events_bytes": raw_events_bytes,
         "raw_events_limit": raw_events_limit,
         "raw_events_total": raw_events_total,
@@ -174,6 +175,7 @@ def _run_docker(
             timed_out=True, identity_files_written=identity,
             payload_error_type=metadata.get("payload_error_type", ""),
             payload_error=metadata.get("payload_error", ""),
+            missing_dependencies=metadata.get("missing_dependencies", []),
             payload_execution_attempted=metadata.get("payload_execution_attempted", False),
             reason=f"容器执行超时 ({timeout}s)",
         )
@@ -203,6 +205,7 @@ def _run_docker(
         identity_files_written=identity,
         payload_error_type=metadata.get("payload_error_type", ""),
         payload_error=metadata.get("payload_error", ""),
+        missing_dependencies=metadata.get("missing_dependencies", []),
         payload_execution_attempted=metadata.get("payload_execution_attempted", False),
     )
 
@@ -242,6 +245,7 @@ def _run_subprocess(workspace: Path, config_path: Path, timeout: int) -> Sandbox
             timed_out=True, identity_files_written=identity,
             payload_error_type=metadata.get("payload_error_type", ""),
             payload_error=metadata.get("payload_error", ""),
+            missing_dependencies=metadata.get("missing_dependencies", []),
             payload_execution_attempted=metadata.get("payload_execution_attempted", False),
             reason=f"子进程执行超时 ({timeout}s)",
         )
@@ -259,6 +263,7 @@ def _run_subprocess(workspace: Path, config_path: Path, timeout: int) -> Sandbox
         identity_files_written=identity,
         payload_error_type=metadata.get("payload_error_type", ""),
         payload_error=metadata.get("payload_error", ""),
+        missing_dependencies=metadata.get("missing_dependencies", []),
         payload_execution_attempted=metadata.get("payload_execution_attempted", False),
         reason="" if _SENTINEL_BEGIN in r.stdout else "子进程未产出行为清单",
     )

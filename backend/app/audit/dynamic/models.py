@@ -103,6 +103,7 @@ class SandboxRunResult:
     identity_files_written: list[str] = field(default_factory=list)
     payload_error_type: str = ""
     payload_error: str = ""
+    missing_dependencies: list[str] = field(default_factory=list)
     payload_execution_attempted: bool = False
     reason: str = ""
     agent: dict = field(default_factory=dict)
