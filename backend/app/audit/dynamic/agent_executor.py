@@ -872,6 +872,16 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
                     removed_network.returncode == 0
                     or "not found" in removed_network.stderr.lower()
                 )
+                network_inspect = subprocess.run(
+                    ["docker", "network", "inspect", network_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                cleanup["network_removed"] = (
+                    cleanup["network_removed"] and network_inspect.returncode != 0
+                )
             if not all(
                 cleanup[key]
                 for key in ("runner_stop", "runner_rm", "runner_absent", "network_removed")
@@ -887,6 +897,18 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
             check=False,
         )
     if cleanup_error:
+        failure_manifest = {
+            "collector_status": "collector_failed",
+            "error": cleanup_error,
+            "cleanup": cleanup,
+            "timed_out": timed_out,
+            "policy_hash": policy.hash(),
+        }
+        (evidence_dir / "manifest.json.tmp").write_text(
+            json.dumps(failure_manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (evidence_dir / "manifest.json.tmp").replace(evidence_dir / "manifest.json")
         shutil.rmtree(workspace_parent, ignore_errors=True)
         raise RuntimeError(cleanup_error)
     collector = file_manifest(staging)
