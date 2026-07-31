@@ -626,3 +626,27 @@ def test_resolve_runner_image_prefers_environment(monkeypatch):
     monkeypatch.setenv("SKILLGUARD_RUNNER_IMAGE", "pinned@sha256:abc")
     assert agent_executor.resolve_runner_image() == "pinned@sha256:abc"
     assert agent_executor.resolve_runner_image("other:tag") == "pinned@sha256:abc"
+
+
+def test_stubbed_missing_dependency_without_events_is_dependency_missing():
+    result = run_in_sandbox(
+        "import definitely_missing_dependency_only\n",
+        honeypot=build_honeypot(),
+        backend="subprocess",
+        timeout=10,
+    )
+    assert result.missing_dependencies
+    assert result.payload_error_type == ""
+    assert not result.events
+    assert analyze(result).stage_status == "dependency_missing"
+
+
+def test_framework_stdlib_paths_are_filtered_from_events():
+    result = run_in_sandbox(
+        "x = 1 + 1\n",
+        honeypot=build_honeypot(),
+        backend="subprocess",
+        timeout=10,
+    )
+    assert not result.events
+    assert analyze(result).stage_status == "completed_no_signal"

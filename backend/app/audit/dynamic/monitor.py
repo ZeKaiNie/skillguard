@@ -101,13 +101,11 @@ def analyze(
         stage_status = "compile_failed"
     elif run_result.events:
         stage_status = "completed_with_signal"
-    elif (
-        run_result.payload_error_type in {
-            "ImportError",
-            "ModuleNotFoundError",
-            "FileNotFoundError",
-        }
-    ):
+    elif run_result.payload_error_type in {
+        "ImportError",
+        "ModuleNotFoundError",
+        "FileNotFoundError",
+    } or (run_result.missing_dependencies and not run_result.payload_error_type):
         stage_status = "dependency_missing"
     else:
         stage_status = "completed_no_signal"

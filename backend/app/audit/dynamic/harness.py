@@ -133,6 +133,7 @@ def _stringify(value, limit: int = 300) -> str:
 _FRAMEWORK_PATH_PARTS = (
     "/usr/lib/python",
     "/usr/local/lib/python",
+    "lib/python3.",
     "site-packages",
     "dist-packages",
     "lib-dynload",
