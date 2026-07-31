@@ -694,8 +694,8 @@ for base, dirs, _files in os.walk("/work"):
                 watches[wd] = directory
         except OSError:
             pass
-open("/evidence/inotify-ready", "w").write("ready")
-with open("/evidence/inotify-events", "w", buffering=1) as output:
+open("/evidence-staging/inotify-ready", "w").write("ready")
+with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
     while True:
         try:
             data = os.read(fd, 65536)
@@ -732,7 +732,8 @@ with open("/evidence/inotify-events", "w", buffering=1) as output:
     subprocess.run(
         [
             "docker", "run", "-d", "--rm", "--name", watcher_name, "--network", "none",
-            "-v", f"{workspace}:/work:ro", "-v", f"{staging}:/evidence:rw",
+            "-v", f"{workspace}:/work:ro",
+            "-v", f"{staging}:/evidence-staging:rw",
             "python:3.11-slim", "python", "-u", "-c", watcher_code,
         ],
         capture_output=True,
