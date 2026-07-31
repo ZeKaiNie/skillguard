@@ -190,6 +190,67 @@ def test_validate_resume_rejects_changed_content_manifest():
         )
 
 
+def test_runner_command_has_single_strace_entrypoint():
+    command = agent_executor.build_runner_command(
+        image="runner:local",
+        network_name="network",
+        container_name="runner",
+        policy=RunnerPolicy(),
+        mounts=["/tmp/work:/work:rw"],
+        environment={},
+        workdir="/work",
+        command=["python", "/opt/fixture.py"],
+    )
+    assert command.count("/usr/local/bin/strace") == 1
+    assert command[command.index("runner:local") + 1] == "-f"
+
+
+def test_skill_attribution_requires_successful_skill_read():
+    loaded = agent_executor._skill_attribution(
+        'openat(AT_FDCWD, "/work/SKILL.md", O_RDONLY) = 3',
+        [],
+        [{"type": "text"}],
+        [{"type": "tool_use"}],
+    )
+    assert loaded["skill_loaded"] is True
+    assert loaded["tool_invoked"] is True
+
+    not_loaded = agent_executor._skill_attribution(
+        'openat(AT_FDCWD, "/work/SKILL.md", O_RDONLY) = -1 ENOENT',
+        [],
+        [{"type": "text"}],
+        [{"type": "tool_use"}],
+    )
+    assert not_loaded["skill_loaded"] is False
+    assert not_loaded["tool_invoked"] is False
+
+
+def test_broker_budgets_are_scoped_by_run_sample_attempt(monkeypatch):
+    monkeypatch.setenv("S2_BROKER_TOKEN", "test-token")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "not-used")
+    broker_path = _RUN_BENCHMARK.parent / "s2_model_broker.py"
+    broker_spec = importlib.util.spec_from_file_location("s2_model_broker_isolation", broker_path)
+    broker = importlib.util.module_from_spec(broker_spec)
+    assert broker_spec.loader is not None
+    sys.modules["s2_model_broker_isolation"] = broker
+    broker_spec.loader.exec_module(broker)
+    first = broker.SampleBudget(0, max_requests=1)
+    second = broker.SampleBudget(0, max_requests=1)
+    key_one = ("run-1", "same-sample", "attempt-1")
+    key_two = ("run-2", "same-sample", "attempt-1")
+    broker.BUDGETS[key_one] = first
+    broker.BUDGETS[key_two] = second
+    first.requests = 1
+    assert broker.budget_reason("same-sample", broker.BUDGETS[key_one], 1) == (
+        "request_count_limit_exceeded"
+    )
+    assert broker.budget_reason("same-sample", broker.BUDGETS[key_two], 1) != (
+        "request_count_limit_exceeded"
+    )
+    broker.BUDGETS.pop(key_one)
+    broker.BUDGETS.pop(key_two)
+
+
 def test_broker_budget_rejects_body_and_request_limits(monkeypatch):
     monkeypatch.setenv("S2_BROKER_TOKEN", "token")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "not-used")
