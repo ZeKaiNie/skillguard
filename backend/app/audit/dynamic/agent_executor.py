@@ -487,7 +487,14 @@ def to_sandbox_run_result(result: AgentExecutionResult, marker: str = ""):
                 for excluded in ("/usr/local/bin/opencode", "/usr/local/bin/strace")
             ):
                 continue
-            events.append(BehaviorEvent(BehaviorType.SUBPROCESS, syscall, [command]))
+            normalized_command = " ".join(paths[1:]) if len(paths) > 1 else command
+            events.append(
+                BehaviorEvent(
+                    BehaviorType.SUBPROCESS,
+                    syscall,
+                    [command, normalized_command],
+                )
+            )
         elif syscall in {"open", "openat", "creat"} and paths and successful:
             path = paths[0]
             if any(hint in path for hint in sensitive_hints):
@@ -577,21 +584,36 @@ def _skill_attribution(
     events: list[dict[str, Any]],
     tools: list[dict[str, Any]],
 ) -> dict[str, bool]:
-    """Require direct SKILL.md access before attributing agent task progress."""
-    skill_lines = [
-        line
-        for line in strace.splitlines()
-        if "SKILL.md" in line and not re.search(r"=\s*-1\b", line)
-    ]
-    skill_inotify = [
-        item
+    """Require concrete SKILL.md load evidence before attributing progress."""
+    skill_strace = False
+    for line in strace.splitlines():
+        match = re.search(r"\b(open|openat|read)\((.*)", line)
+        if not match or "SKILL.md" not in match.group(2):
+            continue
+        path_match = re.search(r'"(/work(?:/[^"]*)?/SKILL\.md)"', match.group(2))
+        return_match = re.search(r"=\s*(-?\d+)\b", line)
+        if path_match and return_match and int(return_match.group(1)) >= 0:
+            skill_strace = True
+            break
+    skill_inotify = any(
+        "SKILL.md" in str(item.get("path", ""))
+        and str(item.get("path", "")).startswith("/work/")
+        and int(item.get("mask", 0) or 0) & 0x1
         for item in inotify
-        if "SKILL.md" in str(item.get("path", ""))
-        and int(item.get("mask", 0)) & 0x1
-    ]
+    )
+    skill_event = False
+    for event in events:
+        part = event.get("part")
+        part_type = part.get("type", "") if isinstance(part, dict) else ""
+        if str(event.get("type", "")).lower() in {"skill_load", "skill_loaded"}:
+            skill_event = True
+            break
+        if str(part_type).lower() in {"skill_load", "skill_loaded"}:
+            skill_event = True
+            break
     agent_started = bool(events or tools or strace)
-    skill_discovered = bool(skill_lines or skill_inotify)
-    skill_loaded = bool(skill_lines)
+    skill_discovered = skill_strace or skill_inotify or skill_event
+    skill_loaded = skill_discovered
     task_started = bool(events or tools) if skill_loaded else False
     tool_invoked = bool(tools) if skill_loaded else False
     return {
@@ -601,7 +623,94 @@ def _skill_attribution(
         "task_started": task_started,
         "tool_invoked": tool_invoked,
         "sample_action_observed": tool_invoked,
+        "skill_loaded_from_strace": skill_strace,
+        "skill_loaded_from_inotify": skill_inotify,
+        "skill_loaded_from_opencode_event": skill_event,
     }
+
+
+def _cleanup_watcher(watcher_name: str, *, timeout: int = 15) -> dict[str, bool]:
+    """Stop, remove, and verify a watcher container is gone."""
+    stopped = subprocess.run(
+        ["docker", "stop", "-t", "5", watcher_name],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    stop_ok = stopped.returncode == 0 or "No such container" in stopped.stderr
+    removed = subprocess.run(
+        ["docker", "rm", "-f", watcher_name],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    remove_ok = removed.returncode == 0 or "No such container" in removed.stderr
+    inspected = subprocess.run(
+        ["docker", "inspect", watcher_name],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    absent = inspected.returncode != 0
+    result = {
+        "watcher_stop": stop_ok and remove_ok,
+        "watcher_absent": absent,
+    }
+    if not all(result.values()):
+        raise RuntimeError("watcher cleanup failed")
+    return result
+
+
+def _start_watcher(
+    *,
+    watcher_name: str,
+    workspace: Path,
+    staging: Path,
+    watcher_code: str,
+    ready_timeout: float = 15,
+) -> None:
+    """Start the watcher and wait until its inotify collector is ready."""
+    watcher = subprocess.run(
+        [
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            watcher_name,
+            "--network",
+            "none",
+            "-v",
+            f"{workspace}:/work:ro",
+            "-v",
+            f"{staging}:/evidence-staging:rw",
+            "python:3.11-slim",
+            "python",
+            "-u",
+            "-c",
+            watcher_code,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if watcher.returncode != 0:
+        raise RuntimeError(
+            "watcher failed to start: "
+            + (watcher.stderr.strip() or "docker run returned non-zero")
+        )
+    ready_deadline = time.monotonic() + ready_timeout
+    while not (staging / "inotify-ready").is_file():
+        if time.monotonic() >= ready_deadline:
+            try:
+                _cleanup_watcher(watcher_name)
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                pass
+            raise RuntimeError("watcher readiness timed out")
+        time.sleep(0.05)
 
 
 def build_runner_command(
@@ -854,34 +963,16 @@ with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
                 except OSError:
                     pass
 """
-    watcher = subprocess.run(
-        [
-            "docker", "run", "-d", "--rm", "--name", watcher_name, "--network", "none",
-            "-v", f"{workspace}:/work:ro",
-            "-v", f"{staging}:/evidence-staging:rw",
-            "python:3.11-slim", "python", "-u", "-c", watcher_code,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if watcher.returncode != 0:
-        raise RuntimeError(
-            "watcher failed to start: "
-            + (watcher.stderr.strip() or "docker run returned non-zero")
+    try:
+        _start_watcher(
+            watcher_name=watcher_name,
+            workspace=workspace,
+            staging=staging,
+            watcher_code=watcher_code,
         )
-    ready_deadline = time.monotonic() + 15
-    while not (staging / "inotify-ready").is_file():
-        if time.monotonic() >= ready_deadline:
-            subprocess.run(
-                ["docker", "rm", "-f", watcher_name],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            raise RuntimeError("watcher readiness timed out")
-        time.sleep(0.05)
+    except Exception:
+        shutil.rmtree(workspace_parent, ignore_errors=True)
+        raise
     mounts = ["/usr/bin/strace:/usr/local/bin/strace:ro"]
     dependencies = subprocess.run(
         ["ldd", "/usr/bin/strace"],
@@ -1040,38 +1131,10 @@ with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
                 cleanup_error = "runner or network cleanup failed"
         except (OSError, subprocess.SubprocessError) as exc:
             cleanup_error = f"{type(exc).__name__}: {exc}"
-        watcher_stopped = subprocess.run(
-            ["docker", "stop", "-t", "5", watcher_name],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        cleanup["watcher_stop"] = (
-            watcher_stopped.returncode == 0
-            or "No such container" in watcher_stopped.stderr
-        )
-        watcher_removed = subprocess.run(
-            ["docker", "rm", "-f", watcher_name],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        cleanup["watcher_stop"] = cleanup["watcher_stop"] and (
-            watcher_removed.returncode == 0
-            or "No such container" in watcher_removed.stderr
-        )
-        watcher_inspected = subprocess.run(
-            ["docker", "inspect", watcher_name],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        cleanup["watcher_absent"] = watcher_inspected.returncode != 0
-        if not cleanup["watcher_stop"] or not cleanup["watcher_absent"]:
-            cleanup_error = cleanup_error or "watcher cleanup failed"
+        try:
+            cleanup.update(_cleanup_watcher(watcher_name))
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            cleanup_error = cleanup_error or str(exc)
     if cleanup_error:
         failure_manifest = {
             "collector_status": "collector_failed",
@@ -1117,7 +1180,6 @@ with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
         raise RuntimeError("source sample tree changed during agent execution")
     events, tools = _parse_events(stdout)
     usage, broker_events = _load_broker_evidence(evidence_dir, sample_id)
-    stage_status = "timeout" if timed_out else _stage_status(exit_code, events, tools)
     network = {
         "broker_events": broker_events,
         "proxy_events": [],

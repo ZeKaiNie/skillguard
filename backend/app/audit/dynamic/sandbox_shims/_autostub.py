@@ -122,6 +122,14 @@ class _StubModule(types.ModuleType):
 
 # 有真实 urllib 实现的联网类库（值 = 兜底 finder 里对应的构造函数名）
 _REAL_NET_MODULES = {"requests", "httpx", "wget", "urllib3"}
+_PLATFORM_MODULES = {
+    "_winapi",
+    "_posixsubprocess",
+    "msvcrt",
+    "nt",
+    "posix",
+    "winreg",
+}
 
 
 class _AutoStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
@@ -131,6 +139,8 @@ class _AutoStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         # 联网类库交给对应真实 shim（它们是 _shims 目录下的真实 .py），此处不接管
         top = fullname.split(".")[0]
         if top in _REAL_NET_MODULES:
+            return None
+        if top in _PLATFORM_MODULES or top.startswith("_"):
             return None
         if fullname not in MISSING_DEPENDENCIES:
             MISSING_DEPENDENCIES.append(fullname)

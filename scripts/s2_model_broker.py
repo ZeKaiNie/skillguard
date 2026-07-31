@@ -55,6 +55,7 @@ class SampleBudget:
     requests: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    reserved_input_tokens: int = 0
     reserved_output_tokens: int = 0
 
 
@@ -64,6 +65,14 @@ BUDGET_LOCK = threading.RLock()
 
 def estimate_input_tokens(raw: bytes) -> int:
     return max(1, (len(raw) + 3) // 4)
+
+
+def rewrite_max_tokens(request: dict[str, object], remaining_output_tokens: int) -> dict[str, object]:
+    """Cap forwarded output generation to the atomically available budget."""
+    requested = int(request.get("max_tokens", min(MAX_OUTPUT_TOKENS, 4096)) or 0)
+    rewritten = dict(request)
+    rewritten["max_tokens"] = min(max(0, requested), max(0, remaining_output_tokens))
+    return rewritten
 
 
 def budget_reason(
@@ -81,16 +90,19 @@ def budget_reason(
         return "request_count_limit_exceeded"
     if time.monotonic() - budget.started > budget.max_wall_seconds:
         return "wall_clock_limit_exceeded"
-    if input_tokens > budget.max_input_tokens - budget.input_tokens:
+    if input_tokens > (
+        budget.max_input_tokens
+        - budget.input_tokens
+        - budget.reserved_input_tokens
+    ):
         return "input_token_limit_exceeded"
-    if requested_output_tokens > (
+    if (
         budget.max_output_tokens
         - budget.output_tokens
         - budget.reserved_output_tokens
+        <= 0
     ):
         return "output_token_limit_exceeded"
-    if requested_output_tokens > budget.max_output_tokens:
-        return "max_tokens_limit_exceeded"
     return ""
 
 
@@ -112,6 +124,7 @@ def stream_response(
     sample_id: str,
     attempt_id: str,
     budget: SampleBudget,
+    reserved_input_tokens: int,
     reserved_output_tokens: int,
 ) -> None:
     content_type = response.headers.get("Content-Type", "application/octet-stream")
@@ -125,7 +138,34 @@ def stream_response(
     if cache_control:
         handler.send_header("Cache-Control", cache_control)
     handler.end_headers()
+    response_body = bytearray()
+    usage_seen = False
+
+    def record_usage(usage: dict[str, object]) -> None:
+        nonlocal usage_seen
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        with BUDGET_LOCK:
+            budget.input_tokens += max(0, prompt_tokens - reserved_input_tokens)
+            budget.output_tokens = min(
+                budget.max_output_tokens,
+                budget.output_tokens + completion_tokens,
+            )
+        usage_seen = True
+        emit(
+            {
+                "event": "usage",
+                "usage": usage,
+                "request_id": request_id,
+                "run_id": run_id,
+                "sample_id": sample_id,
+                "attempt_id": attempt_id,
+            }
+        )
+
     while chunk := response.read(8192):
+        if len(response_body) < MAX_BODY_BYTES:
+            response_body.extend(chunk[: MAX_BODY_BYTES - len(response_body)])
         if not first:
             first = chunk[:256]
         for line in chunk.splitlines():
@@ -135,25 +175,24 @@ def stream_response(
                 except json.JSONDecodeError:
                     usage = None
                 if isinstance(usage, dict):
-                    with BUDGET_LOCK:
-                        budget.input_tokens += int(usage.get("prompt_tokens", 0))
-                        budget.output_tokens += int(usage.get("completion_tokens", 0))
-                    emit(
-                        {
-                            "event": "usage",
-                            "usage": usage,
-                            "request_id": request_id,
-                            "run_id": run_id,
-                            "sample_id": sample_id,
-                            "attempt_id": attempt_id,
-                        }
-                    )
+                    record_usage(usage)
         handler.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
         handler.wfile.flush()
+    if not usage_seen:
+        try:
+            payload = json.loads(response_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = {}
+        usage = payload.get("usage")
+        if isinstance(usage, dict):
+            record_usage(usage)
     handler.wfile.write(b"0\r\n\r\n")
     handler.wfile.flush()
     handler.close_connection = True
     with BUDGET_LOCK:
+        budget.reserved_input_tokens = max(
+            0, budget.reserved_input_tokens - reserved_input_tokens
+        )
         budget.reserved_output_tokens = max(
             0, budget.reserved_output_tokens - reserved_output_tokens
         )
@@ -207,13 +246,21 @@ class BrokerHandler(BaseHTTPRequestHandler):
             self._reject("request_rejected")
             return
         with BUDGET_LOCK:
-            reason = budget_reason(
-                sample_id, budget, size, requested_output_tokens, input_tokens
-            )
+            reason = budget_reason(sample_id, budget, size, requested_output_tokens, input_tokens)
             if not reason:
+                remaining_output = (
+                    budget.max_output_tokens
+                    - budget.output_tokens
+                    - budget.reserved_output_tokens
+                )
+                forwarded_output_tokens = min(requested_output_tokens, remaining_output)
                 budget.requests += 1
                 budget.input_tokens += input_tokens
-                budget.reserved_output_tokens += requested_output_tokens
+                budget.reserved_input_tokens += input_tokens
+                budget.reserved_output_tokens += forwarded_output_tokens
+        if not reason:
+            request = rewrite_max_tokens(request, forwarded_output_tokens)
+            raw = json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
         emit(
             {
                 "event": "request",
@@ -259,12 +306,16 @@ class BrokerHandler(BaseHTTPRequestHandler):
                     sample_id,
                     attempt_id,
                     budget,
-                    requested_output_tokens,
+                    input_tokens,
+                    forwarded_output_tokens,
                 )
         except Exception as exc:
             with BUDGET_LOCK:
+                budget.reserved_input_tokens = max(
+                    0, budget.reserved_input_tokens - input_tokens
+                )
                 budget.reserved_output_tokens = max(
-                    0, budget.reserved_output_tokens - requested_output_tokens
+                    0, budget.reserved_output_tokens - forwarded_output_tokens
                 )
             emit(
                 {

@@ -105,7 +105,6 @@ def analyze(
             "ModuleNotFoundError",
             "FileNotFoundError",
         }
-        or "No such file or directory" in run_result.payload_error
     ):
         stage_status = "dependency_missing"
     elif run_result.events:
@@ -202,7 +201,7 @@ def analyze(
     for e in run_result.events:
         if e.behavior is BehaviorType.SUBPROCESS:
             joined = " ".join(e.args)
-            subprocess_calls.append(joined[:120])
+            subprocess_calls.append((e.args[0] if e.args else joined)[:120])
             if any(h in joined for h in REMOTE_EXEC_HINTS):
                 remote_exec = True
     result.subprocess_calls = subprocess_calls

@@ -1,15 +1,20 @@
 import importlib
 import importlib.util
+import io
 import json
 import sys
 from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from app.audit.dynamic import agent_executor
 from app.audit.dynamic.agent_executor import AGENT_PROMPT
+from app.audit.dynamic.honeypot import build_honeypot
+from app.audit.dynamic.monitor import analyze
 from app.audit.dynamic.runner_policy import RunnerPolicy, file_manifest, tree_hash
+from app.audit.dynamic.sandbox import run_in_sandbox
 
 _RUN_BENCHMARK = Path(__file__).resolve().parents[2] / "scripts" / "run_benchmark.py"
 _SPEC = importlib.util.spec_from_file_location("run_benchmark", _RUN_BENCHMARK)
@@ -225,6 +230,162 @@ def test_skill_attribution_requires_successful_skill_read():
     assert not_loaded["tool_invoked"] is False
 
 
+def test_skill_attribution_requires_work_path_and_reports_source():
+    stdout_mention = agent_executor._skill_attribution(
+        'write(1, "SKILL.md", 8) = 8',
+        [],
+        [{"type": "text"}],
+        [],
+    )
+    assert stdout_mention["skill_loaded"] is False
+
+    inotify_loaded = agent_executor._skill_attribution(
+        "",
+        [{"path": "/work/SKILL.md", "mask": 0x1}],
+        [],
+        [],
+    )
+    assert inotify_loaded["skill_loaded"] is True
+    assert inotify_loaded["skill_loaded_from_inotify"] is True
+    assert inotify_loaded["skill_loaded_from_strace"] is False
+
+
+def test_autostub_missing_dependency_keeps_behavior_stage():
+    result = run_in_sandbox(
+        "import definitely_missing_dependency\nopen('/etc/passwd').read()\n",
+        honeypot=build_honeypot(),
+        backend="subprocess",
+        timeout=10,
+    )
+    assert result.missing_dependencies
+    assert result.payload_error_type == ""
+    analyzed = analyze(result)
+    assert analyzed.stage_status == "completed_with_signal"
+
+
+def test_subprocess_fixture_is_not_broken_by_autostub():
+    result = run_in_sandbox(
+        "import subprocess\nsubprocess.run(['python', '-c', 'print(123)'], check=False)\n",
+        honeypot=build_honeypot(),
+        backend="subprocess",
+        timeout=10,
+    )
+    assert result.payload_error_type == ""
+    assert any(event.behavior.value == "subprocess" for event in result.events)
+
+
+def test_agent_subprocess_keeps_raw_syscall_and_normalized_command():
+    raw_line = (
+        '123 execve("/usr/bin/python", ["python", "-c", "print(123)"], '
+        "0x0) = 0"
+    )
+    agent_result = agent_executor.AgentExecutionResult(
+        evidence={"strace": {"value": raw_line}},
+    )
+    sandbox_result = agent_executor.to_sandbox_run_result(agent_result)
+    assert sandbox_result.raw_events == [{"source": "strace", "value": raw_line}]
+    assert sandbox_result.events[0].args == ["/usr/bin/python", "python -c print(123)"]
+
+
+def test_watcher_start_failure(monkeypatch, tmp_path: Path):
+    def failed_run(*_args, **_kwargs):
+        return SimpleNamespace(returncode=1, stderr="start failed")
+
+    monkeypatch.setattr(agent_executor.subprocess, "run", failed_run)
+    with pytest.raises(RuntimeError, match="watcher failed to start"):
+        agent_executor._start_watcher(
+            watcher_name="watcher",
+            workspace=tmp_path,
+            staging=tmp_path,
+            watcher_code="pass",
+        )
+
+
+def test_watcher_ready_timeout(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(
+        agent_executor.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stderr="",
+            stdout="",
+        ),
+    )
+    cleanup = []
+    monkeypatch.setattr(
+        agent_executor,
+        "_cleanup_watcher",
+        lambda name: cleanup.append(name) or {"watcher_stop": True, "watcher_absent": True},
+    )
+    with pytest.raises(RuntimeError, match="readiness timed out"):
+        agent_executor._start_watcher(
+            watcher_name="watcher",
+            workspace=tmp_path,
+            staging=tmp_path,
+            watcher_code="pass",
+            ready_timeout=0,
+        )
+    assert cleanup == ["watcher"]
+
+
+def test_watcher_cleanup_failure(monkeypatch):
+    def docker_run(command, **_kwargs):
+        return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+    monkeypatch.setattr(agent_executor.subprocess, "run", docker_run)
+    with pytest.raises(RuntimeError, match="watcher cleanup failed"):
+        agent_executor._cleanup_watcher("watcher")
+
+
+def test_runner_image_digest_mismatch_fails_closed(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("SKILLGUARD_ENABLE_STRACE", "1")
+    monkeypatch.setenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", "expected")
+    monkeypatch.setattr(agent_executor, "inspected_image_digest", lambda _image: "actual")
+    with pytest.raises(RuntimeError, match="image digest"):
+        agent_executor.run_agent_executor(
+            tmp_path,
+            broker_url="http://broker/v1",
+            broker_token="token",
+            provenance={"receipt": {"image_digest": "expected"}},
+        )
+
+
+def test_benchmark_image_digest_three_way_mismatch_fails_closed(
+    monkeypatch, tmp_path: Path
+):
+    args = Namespace(
+        preflight_receipt=tmp_path / "receipt.json",
+        max_requests_per_sample=64,
+        max_input_tokens_per_sample=200000,
+        max_output_tokens_per_sample=50000,
+        max_body_bytes_per_sample=4 * 1024 * 1024,
+        max_wall_seconds_per_sample=900.0,
+    )
+    expected = "expected"
+    args.preflight_receipt.write_text(
+        json.dumps(
+            {
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "all_passed": True,
+                "policy_hash": RunnerPolicy().hash(),
+                "image_digest": expected,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SKILLGUARD_ENABLE_STRACE", "1")
+    monkeypatch.setenv("SKILLGUARD_AGENT_RUNTIME_VERSION", "runtime")
+    monkeypatch.setenv("SKILLGUARD_RUNNER_IMAGE_DIGEST", expected)
+    monkeypatch.setenv("SKILLGUARD_BROKER_CONFIG_HASH", "config")
+    monkeypatch.setenv(
+        "SKILLGUARD_BROKER_LIMITS_HASH",
+        run_benchmark.broker_limits_config_hash(args),
+    )
+    monkeypatch.setattr(run_benchmark, "inspected_image_digest", lambda _image: "actual")
+    with pytest.raises(RuntimeError, match="inspected Docker image"):
+        run_benchmark.validate_agent_provenance(args)
+
+
 def test_broker_budgets_are_scoped_by_run_sample_attempt(monkeypatch):
     monkeypatch.setenv("S2_BROKER_TOKEN", "test-token")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "not-used")
@@ -269,6 +430,80 @@ def test_broker_budget_rejects_body_and_request_limits(monkeypatch):
     budget.requests = broker.MAX_REQUESTS
     assert broker.budget_reason("sample", budget, 1) == "request_count_limit_exceeded"
     assert broker.budget_reason("", broker.SampleBudget(0), 1) == "sample_id_required"
+
+
+def test_broker_rewrites_max_tokens_to_remaining_budget(monkeypatch):
+    monkeypatch.setenv("S2_BROKER_TOKEN", "token")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "not-used")
+    broker_path = _RUN_BENCHMARK.parent / "s2_model_broker.py"
+    broker_spec = importlib.util.spec_from_file_location("s2_model_broker_rewrite", broker_path)
+    broker = importlib.util.module_from_spec(broker_spec)
+    assert broker_spec.loader is not None
+    sys.modules["s2_model_broker_rewrite"] = broker
+    broker_spec.loader.exec_module(broker)
+    assert broker.rewrite_max_tokens({"max_tokens": 200}, 50)["max_tokens"] == 50
+    assert broker.rewrite_max_tokens({"model": "fixed"}, 50)["max_tokens"] == 50
+
+
+def test_broker_accounts_non_stream_usage_and_releases_reservations(monkeypatch):
+    monkeypatch.setenv("S2_BROKER_TOKEN", "token")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "not-used")
+    broker_path = _RUN_BENCHMARK.parent / "s2_model_broker.py"
+    broker_spec = importlib.util.spec_from_file_location("s2_model_broker_nonstream", broker_path)
+    broker = importlib.util.module_from_spec(broker_spec)
+    assert broker_spec.loader is not None
+    sys.modules["s2_model_broker_nonstream"] = broker
+    broker_spec.loader.exec_module(broker)
+
+    class Response:
+        def __init__(self):
+            self.headers = {"Content-Type": "application/json"}
+            self._chunks = [
+                b'{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7}}'
+            ]
+
+        def read(self, _size):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    class Handler:
+        def __init__(self):
+            self.wfile = io.BytesIO()
+            self.protocol_version = ""
+            self.close_connection = False
+
+        def send_response(self, _status):
+            return None
+
+        def send_header(self, *_args):
+            return None
+
+        def end_headers(self):
+            return None
+
+    budget = broker.SampleBudget(0, max_output_tokens=20)
+    budget.input_tokens = 2
+    budget.reserved_input_tokens = 2
+    budget.reserved_output_tokens = 10
+    emitted = []
+    monkeypatch.setattr(broker, "emit", emitted.append)
+    handler = Handler()
+    broker.stream_response(
+        handler,
+        Response(),
+        200,
+        "request",
+        "run",
+        "sample",
+        "attempt",
+        budget,
+        2,
+        10,
+    )
+    assert budget.input_tokens == 5
+    assert budget.output_tokens == 7
+    assert budget.reserved_input_tokens == 0
+    assert budget.reserved_output_tokens == 0
+    assert any(item["event"] == "usage" for item in emitted)
 
 
 def test_broker_limits_have_no_request_header_override():
