@@ -58,24 +58,56 @@ parallel, so wall-clock and resource figures stay comparable.
 ## Commands
 
 ```bash
-# whole series
-DASHSCOPE_API_KEY=... scripts/s3_sequence.sh
-
-# single round
-DASHSCOPE_API_KEY=... scripts/s3_run.sh legacy s3-legacy-r1
-DASHSCOPE_API_KEY=... scripts/s3_run.sh agent  s3-agent-r1
+DASHSCOPE_API_KEY=... scripts/s3_orchestrate.py plan   # preconditions + series manifest
+DASHSCOPE_API_KEY=... scripts/s3_orchestrate.py run    # all six rounds, in order
+DASHSCOPE_API_KEY=... scripts/s3_orchestrate.py run --round s3-agent-r1
 ```
 
-`scripts/s3_run.sh` refuses to write into an existing run directory: a formal
-round always starts at 0/165 and is never resumed, extended or merged.
+The run ids are the six above and nothing else; a formal round takes no benchmark
+arguments, so neither the command line nor the environment can change the
+protocol. `smoke --arm agent --samples 2` exists for wiring checks and always
+writes to a `smoke-*` run id that is not part of the series.
 
-## Preflight receipts
+## Fail-closed guards
 
-`scripts/run_benchmark.py` rejects a receipt older than 24 h, and the series is
+Before the first byte of the series is written, the orchestrator checks **every**
+target of **all six** rounds — run directory, receipt, preflight log, broker log,
+stdout log — and aborts if any exists. Nothing is resumed, extended or truncated.
+
+`s3-series-manifest.json` is written once, next to the runs, and pins the commit,
+clean-tree status, runner image digest, policy hash, broker config and limits
+hash, split hash and the SHA-256 of this document. Every round re-derives that
+state from the live machine and aborts on any difference, so the series cannot
+straddle two commits, two images or an edited protocol.
+
+The hashes in the table above are re-computed at runtime and compared against
+this file before each round: the protocol card is an assertion about the code,
+not documentation that can silently rot.
+
+## Preflight receipts and per-round archive
+
+`scripts/run_benchmark.py` rejects a receipt older than 24 h and the series is
 longer than that, so every agent round regenerates its own receipt via
 `scripts/s2_executor_preflight.py` immediately before starting, against the same
-frozen image, policy and broker script. Receipts are archived per round with the
-run artifacts; they are generated attestations and are not committed as source.
+frozen image, policy and broker script. Receipts are generated attestations and
+are not committed as source.
+
+After the broker container starts, the round blocks until the broker actually
+accepts connections; the first sample never races the listener, so a startup race
+cannot show up as a sample failure.
+
+Each round is archived in place:
+
+```text
+runs/<run-id>/
+  config.json, content-tree-manifest.json, samples/*.json   # written by run_benchmark
+  orchestration/preflight-receipt.json
+  orchestration/preflight.log
+  orchestration/broker-events.jsonl
+  orchestration/stdout.log
+  orchestration/round-state.json      # commit, image digest and hashes of this round
+  hashes.sha256                       # SHA-256 of every file above, excluding itself
+```
 
 ## Known measurement caveats (do not fix mid-series)
 
@@ -100,6 +132,11 @@ rewrites raw records.
 7. Agent activation uses a generic prompt, not the dataset's skill-specific
    trigger. A malicious branch that never fires means "not observed under this
    task", never "benign".
-8. The pre-registered gate (deny recall > 3 pp, FPR range < 5 pp) comes from the
+8. The behaviour judge can return `judge_unavailable` because its own output
+   violates the response schema (observed: `evidence and summary must be
+   strings`). That escalates the sample to review, so the `judge_unavailable`
+   rate is a stochastic contributor to the review rate and must be reported
+   separately, with bounds, rather than folded into the decision metrics.
+9. The pre-registered gate (deny recall > 3 pp, FPR range < 5 pp) comes from the
    five-round noise-floor spread, not from a confidence interval or power
    analysis. With 60 benign samples one sample is ~1.67 pp of FPR.
