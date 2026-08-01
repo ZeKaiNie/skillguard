@@ -28,9 +28,11 @@ whole pipeline relative to legacy.
 |---|---|
 | Split | `benchmarks/splits/noise.json` (165 = 105 malicious + 60 benign) |
 | Split SHA-256 | `68662f643e66e1d8fcfc3d2786846e4aa5d227fefe0dba13a1682153fc72318c` |
-| Dataset manifest SHA-256 | `6f2aac4fdea78852e6e67c469a9de9ea64a1ae1ac72449a158e578097aaa3896` |
+| Sample identity SHA-256 | `0784e4d6b85f5a8886cf1b3093f56b0ba77ad472035cea335188419a028e0b20` |
+| Content-tree SHA-256 | `5e08215cde1f219a353b283b2b87ae80ad32e6a854c7cd37d56d39cf3d621904` |
 | Mode | `deep`, `--use-llm`, `--no-cache`, `--seed 42`, `--concurrency 1` |
 | Provider / model | DashScope OpenAI-compatible, `deepseek-v4-flash` for audit, reviewer, agent and behaviour judge |
+| Thinking mode | `default` (`SKILLGUARD_ENABLE_THINKING` unset), as archived with r2 |
 | Agent runtime | `opencode-1.18.10` |
 | Runner base image | `python@sha256:db3ff2e1800a8581e2c48a27c3995339d47bdf046da21c7627accd3d51053a93` |
 | OpenCode tarball SHA-256 | `6b1113da704253fb4da12b41e4236acecb9f2b62949c945f6eeacaa15111b976` |
@@ -58,9 +60,9 @@ parallel, so wall-clock and resource figures stay comparable.
 ## Commands
 
 ```bash
-DASHSCOPE_API_KEY=... scripts/s3_orchestrate.py plan   # preconditions + series manifest
-DASHSCOPE_API_KEY=... scripts/s3_orchestrate.py run    # all six rounds, in order
-DASHSCOPE_API_KEY=... scripts/s3_orchestrate.py run --round s3-agent-r1
+DASHSCOPE_API_KEY=... uv run python scripts/s3_orchestrate.py plan   # preconditions + manifest
+DASHSCOPE_API_KEY=... uv run python scripts/s3_orchestrate.py run    # all six rounds, in order
+DASHSCOPE_API_KEY=... uv run python scripts/s3_orchestrate.py run --round s3-agent-r1
 ```
 
 The run ids are the six above and nothing else; a formal round takes no benchmark
@@ -76,9 +78,32 @@ stdout log — and aborts if any exists. Nothing is resumed, extended or truncat
 
 `s3-series-manifest.json` is written once, next to the runs, and pins the commit,
 clean-tree status, runner image digest, policy hash, broker config and limits
-hash, split hash and the SHA-256 of this document. Every round re-derives that
-state from the live machine and aborts on any difference, so the series cannot
-straddle two commits, two images or an edited protocol.
+hash, model, thinking mode, split hash, the two dataset hashes and the SHA-256 of
+this document. Every round re-derives that state from the live machine and aborts
+on any difference, so the series cannot straddle two commits, two images or an
+edited protocol.
+
+The two dataset hashes are deliberately separate. The **sample identity** hash
+covers `label + skill_id` only, so it is independent of where the dataset is
+mounted; the **content-tree** hash covers every byte, file type, permission bit
+and symlink target of all 165 selected samples, so editing a `SKILL.md` in place
+between rounds aborts the next round even though the ids and paths are unchanged.
+
+Rounds are ordered at run time, not just in a constant: a round starts only if
+every earlier round is complete *and* no later round has artifacts, so `--round`
+cannot skip ahead, back-fill or re-order the series after an interruption.
+
+The child process environment is rebuilt from scratch for every round: all
+`SKILLGUARD_*` variables inherited from the host shell are dropped and only the
+frozen ones are set, so a stray `SKILLGUARD_ENABLE_THINKING` cannot change model
+behaviour mid-series.
+
+A zero exit code is not accepted as success — `run_benchmark` also returns 0
+after an interrupt. A round counts only once `validate_round_complete()` sees 165
+unique sample records, a `utc_finished_at` marker, the summary and content-tree
+manifest, and every orchestration artifact required for the arm. Validation or
+archiving failures write `ROUND-ABORTED.json`, keep all raw artifacts and stop the
+series; they are never swallowed.
 
 The hashes in the table above are re-computed at runtime and compared against
 this file before each round: the protocol card is an assertion about the code,
@@ -100,14 +125,20 @@ Each round is archived in place:
 
 ```text
 runs/<run-id>/
-  config.json, content-tree-manifest.json, samples/*.json   # written by run_benchmark
-  orchestration/preflight-receipt.json
-  orchestration/preflight.log
-  orchestration/broker-events.jsonl
-  orchestration/stdout.log
-  orchestration/round-state.json      # commit, image digest and hashes of this round
-  hashes.sha256                       # SHA-256 of every file above, excluding itself
+  config.json, summary.json, summary.md,
+  content-tree-manifest.json, samples/*.json   # written by run_benchmark
+  orchestration/round-state.json               # both arms: commit, digest, hashes
+  orchestration/stdout.log                     # both arms
+  hashes.sha256                                # every file above, excluding itself
 ```
+
+Required orchestration artifacts differ by arm and are enforced, not inferred
+from whether a file happens to exist:
+
+| Arm | Additionally required |
+|---|---|
+| `agent` | `preflight-receipt.json`, `preflight.log`, `broker-events.jsonl` |
+| `legacy` | `agent-provenance-not-applicable.json` — an explicit record that this arm runs no agent, no preflight and no broker |
 
 ## Known measurement caveats (do not fix mid-series)
 

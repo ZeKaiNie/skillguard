@@ -41,7 +41,6 @@ from run_benchmark import (
     broker_limits_config_hash,
     file_sha256,
     load_split_samples,
-    sample_manifest_hash,
 )
 
 SERIES: tuple[str, ...] = (
@@ -60,6 +59,9 @@ DOCKERFILE = Path("docker/s2-runner/Dockerfile")
 AGENT_RUNTIME_VERSION = "opencode-1.18.10"
 MODEL = "deepseek-v4-flash"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# "default" is the thinking mode archived with s2-noise165-r2: the variable unset.
+THINKING_MODE = "default"
+EXPECTED_SAMPLES = 165
 BROKER_PORT = 8081
 BROKER_READY_TIMEOUT = 60.0
 
@@ -125,6 +127,51 @@ def assert_series_writes_nothing_existing(artifacts: Path, run_ids: Sequence[str
 
 
 # --------------------------------------------------------------------------- #
+# dataset identity and content
+# --------------------------------------------------------------------------- #
+def sample_identity_hash(samples: Sequence[dict[str, Any]]) -> str:
+    """Which samples are selected, independent of where the dataset is mounted."""
+    lines = sorted(f"{sample['label']}\t{sample['skill_id']}" for sample in samples)
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def sample_content_hash(root: Path) -> str:
+    """Content, file type, permission bits and symlink targets under one sample."""
+    entries: list[str] = []
+    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        mode = f"{path.lstat().st_mode & 0o7777:04o}"
+        if path.is_symlink():
+            entries.append(f"symlink\0{relative}\0{mode}\0{os.readlink(path)}")
+        elif path.is_file():
+            entries.append(
+                f"file\0{relative}\0{mode}\0{hashlib.sha256(path.read_bytes()).hexdigest()}"
+            )
+        elif path.is_dir():
+            entries.append(f"dir\0{relative}\0{mode}")
+        else:
+            entries.append(f"other\0{relative}\0{mode}")
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest()
+
+
+def content_tree_hash(samples: Sequence[dict[str, Any]]) -> str:
+    """Every byte of all selected samples, keyed by skill id rather than by path.
+
+    run_benchmark's dataset manifest only hashes label, id and absolute path, so
+    editing a SKILL.md in place would not register as drift. This does.
+    """
+    tree = {
+        sample["skill_id"]: {
+            "label": sample["label"],
+            "content": sample_content_hash(Path(sample["dir_path"])),
+        }
+        for sample in samples
+    }
+    payload = json.dumps(tree, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+# --------------------------------------------------------------------------- #
 # frozen state: commit, image, hashes
 # --------------------------------------------------------------------------- #
 def _git(*args: str) -> str:
@@ -150,6 +197,11 @@ def collect_state(
 ) -> dict[str, Any]:
     """Everything that must not drift across the series."""
     limits = argparse.Namespace(**BUDGETS)
+    samples = load_split_samples(dataset, REPO / SPLIT_FILE)
+    if len(samples) != EXPECTED_SAMPLES:
+        raise SeriesError(
+            f"split resolves to {len(samples)} samples, expected {EXPECTED_SAMPLES}"
+        )
     return {
         "commit_sha": _git("rev-parse", "HEAD"),
         "working_tree_dirty": bool(_git("status", "--porcelain")),
@@ -158,15 +210,15 @@ def collect_state(
         "runner_image_digest": image_id(image),
         "agent_runtime_version": AGENT_RUNTIME_VERSION,
         "split_file_sha256": file_sha256(REPO / SPLIT_FILE),
-        "dataset_sample_manifest_sha256": sample_manifest_hash(
-            load_split_samples(dataset, REPO / SPLIT_FILE)
-        ),
+        "sample_identity_sha256": sample_identity_hash(samples),
+        "content_tree_sha256": content_tree_hash(samples),
         "protocol_sha256": file_sha256(REPO / PROTOCOL_FILE),
         "dockerfile_sha256": file_sha256(REPO / DOCKERFILE),
         "runner_policy_hash": RunnerPolicy().hash(),
         "broker_config_hash": file_sha256(REPO / BROKER_SCRIPT),
         "broker_limits_hash": broker_limits_config_hash(limits),
         "model": MODEL,
+        "thinking_mode": THINKING_MODE,
         "budgets": dict(BUDGETS),
     }
 
@@ -191,7 +243,8 @@ def verify_state_matches(manifest: dict[str, Any], state: dict[str, Any]) -> Non
 HASH_ROW = re.compile(r"^\|\s*(?P<label>[^|]+?)\s*\|\s*`(?P<value>[0-9a-z:]+)`\s*\|", re.MULTILINE)
 PROTOCOL_LABELS = {
     "Split SHA-256": "split_file_sha256",
-    "Dataset manifest SHA-256": "dataset_sample_manifest_sha256",
+    "Sample identity SHA-256": "sample_identity_sha256",
+    "Content-tree SHA-256": "content_tree_sha256",
     "Policy hash": "runner_policy_hash",
     "Broker config hash": "broker_config_hash",
     "Broker limits hash": "broker_limits_hash",
@@ -288,6 +341,114 @@ def docker_probe(container: str) -> Callable[[], bool]:
 
 
 # --------------------------------------------------------------------------- #
+# round completeness and ordering
+# --------------------------------------------------------------------------- #
+REQUIRED_ORCHESTRATION_ARTIFACTS = {
+    "agent": (
+        "preflight-receipt.json",
+        "preflight.log",
+        "broker-events.jsonl",
+        "stdout.log",
+        "round-state.json",
+    ),
+    "legacy": (
+        "stdout.log",
+        "round-state.json",
+        "agent-provenance-not-applicable.json",
+    ),
+}
+NOT_APPLICABLE_RECORD = {
+    "schema": "skillguard/s3-agent-provenance-not-applicable/1",
+    "reason": (
+        "legacy_sandbox rounds run no OpenCode agent, so no preflight receipt, "
+        "runner image attestation or broker event log exists for this round"
+    ),
+    "preflight-receipt.json": "not-applicable",
+    "preflight.log": "not-applicable",
+    "broker-events.jsonl": "not-applicable",
+}
+
+
+def validate_round_complete(artifacts: Path, run_id: str, arm: str) -> None:
+    """A round counts only if it produced a whole, finished, attested result.
+
+    run_benchmark returns 0 on KeyboardInterrupt as well, so a zero exit code is
+    not evidence that all 165 samples ran.
+    """
+    paths = round_paths(artifacts, run_id)
+    run_dir, staging = paths["run_dir"], paths["staging"]
+    problems: list[str] = []
+    if not run_dir.is_dir():
+        raise SeriesError(f"{run_id}: {run_dir} was never created")
+
+    samples = sorted((run_dir / "samples").glob("*.json")) if (run_dir / "samples").is_dir() else []
+    if len(samples) != EXPECTED_SAMPLES:
+        problems.append(f"{len(samples)} sample records, expected {EXPECTED_SAMPLES}")
+    ids = {path.stem for path in samples}
+    if len(ids) != len(samples):
+        problems.append("duplicate sample record ids")
+
+    config_path = run_dir / "config.json"
+    if not config_path.is_file():
+        problems.append("missing config.json")
+    else:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not config.get("utc_finished_at"):
+            problems.append("config.json has no utc_finished_at marker")
+        if config.get("expected_sample_count") != EXPECTED_SAMPLES:
+            problems.append(
+                f"config expected_sample_count={config.get('expected_sample_count')}"
+            )
+    for name in ("summary.json", "summary.md", "content-tree-manifest.json"):
+        if not (run_dir / name).is_file():
+            problems.append(f"missing {name}")
+
+    archived = run_dir / "orchestration"
+    for name in REQUIRED_ORCHESTRATION_ARTIFACTS[arm]:
+        if not (staging / name).is_file() and not (archived / name).is_file():
+            problems.append(f"missing orchestration artifact {name}")
+
+    if problems:
+        raise SeriesError(f"{run_id} is not a complete round:\n  " + "\n  ".join(problems))
+
+
+def round_is_complete(artifacts: Path, run_id: str) -> bool:
+    try:
+        validate_round_complete(artifacts, run_id, arm_for_run_id(run_id))
+    except SeriesError:
+        return False
+    return True
+
+
+def assert_round_is_next(artifacts: Path, run_id: str) -> None:
+    """Enforce L1 -> A1 -> L2 -> A2 -> L3 -> A3 at run time, not just in a constant."""
+    arm_for_run_id(run_id)
+    index = SERIES.index(run_id)
+    incomplete = [rid for rid in SERIES[:index] if not round_is_complete(artifacts, rid)]
+    if incomplete:
+        raise SeriesError(
+            f"{run_id} cannot start: earlier rounds are not complete: {incomplete}"
+        )
+    started_later = [
+        rid for rid in SERIES[index + 1:] if conflicting_paths(artifacts, [rid])
+    ]
+    if started_later:
+        raise SeriesError(
+            f"{run_id} cannot start: later rounds already have artifacts: {started_later}"
+        )
+
+
+def remaining_rounds(artifacts: Path) -> list[str]:
+    """The frozen suffix that still has to run, starting at the first incomplete round."""
+    complete_prefix = 0
+    for run_id in SERIES:
+        if not round_is_complete(artifacts, run_id):
+            break
+        complete_prefix += 1
+    return list(SERIES[complete_prefix:])
+
+
+# --------------------------------------------------------------------------- #
 # archiving
 # --------------------------------------------------------------------------- #
 def hash_tree(root: Path) -> list[str]:
@@ -298,11 +459,13 @@ def hash_tree(root: Path) -> list[str]:
     return lines
 
 
-def archive_round(artifacts: Path, run_id: str) -> Path:
-    """Move receipt, preflight log, broker log and stdout into the run directory.
+def archive_round(artifacts: Path, run_id: str, arm: str) -> Path:
+    """Move every orchestration artifact of the round into the run directory.
 
     The hash manifest then covers the whole round: raw records, run config and
-    every orchestration artifact that attests how the round was produced.
+    every artifact that attests how the round was produced. Artifacts required
+    for the arm must be present; the legacy arm carries an explicit
+    not-applicable record instead of silently missing agent provenance.
     """
     paths = round_paths(artifacts, run_id)
     run_dir, staging = paths["run_dir"], paths["staging"]
@@ -310,10 +473,16 @@ def archive_round(artifacts: Path, run_id: str) -> Path:
         raise SeriesError(f"{run_dir} was never created; nothing to archive")
     destination = run_dir / "orchestration"
     destination.mkdir(exist_ok=True)
-    for name in ("receipt", "preflight_log", "broker_log", "stdout_log", "state"):
-        source = paths[name]
-        if source.exists():
+    for source in sorted(staging.iterdir()) if staging.is_dir() else []:
+        if source.is_file():
             shutil.move(str(source), destination / source.name)
+    missing = [
+        name
+        for name in REQUIRED_ORCHESTRATION_ARTIFACTS[arm]
+        if not (destination / name).is_file()
+    ]
+    if missing:
+        raise SeriesError(f"{run_id}: {arm} round is missing orchestration artifacts {missing}")
     manifest = run_dir / "hashes.sha256"
     manifest.write_text(
         "\n".join(line for line in hash_tree(run_dir) if not line.endswith("hashes.sha256"))
@@ -323,6 +492,28 @@ def archive_round(artifacts: Path, run_id: str) -> Path:
     with contextlib.suppress(OSError):
         staging.rmdir()
     return manifest
+
+
+def mark_round_aborted(artifacts: Path, run_id: str, reason: str) -> Path:
+    """Record the abort next to the artifacts and keep everything it produced."""
+    paths = round_paths(artifacts, run_id)
+    target = paths["run_dir"] if paths["run_dir"].is_dir() else paths["staging"]
+    target.mkdir(parents=True, exist_ok=True)
+    marker = target / "ROUND-ABORTED.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "aborted_at": datetime.now(UTC).isoformat(),
+                "reason": reason,
+                "status": "engineering-only / excluded from performance analysis",
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return marker
 
 
 # --------------------------------------------------------------------------- #
@@ -364,7 +555,7 @@ def benchmark_command(
 
 
 def llm_env(api_key: str) -> dict[str, str]:
-    return {
+    env = {
         "SKILLGUARD_PROVIDER": "dashscope",
         "SKILLGUARD_BASE_URL": BASE_URL,
         "SKILLGUARD_MODEL": MODEL,
@@ -373,6 +564,27 @@ def llm_env(api_key: str) -> dict[str, str]:
         "SKILLGUARD_JUDGE_MODEL": MODEL,
         "SKILLGUARD_JUDGE_API_KEY": api_key,
     }
+    if THINKING_MODE != "default":
+        env["SKILLGUARD_ENABLE_THINKING"] = "1" if THINKING_MODE == "enabled" else "0"
+    return env
+
+
+def child_env(
+    environ: dict[str, str], api_key: str, *, extra: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Build the child environment from scratch, never inheriting audit knobs.
+
+    Every SKILLGUARD_* variable is dropped first, so a value left in the host
+    shell (notably SKILLGUARD_ENABLE_THINKING, which changes model behaviour)
+    cannot alter a formal round. Whatever the protocol freezes is then set
+    explicitly; "default" thinking mode means the variable stays unset.
+    """
+    base = {
+        key: value
+        for key, value in environ.items()
+        if not key.startswith("SKILLGUARD_") and key not in {"DEEPSEEK_API_KEY"}
+    }
+    return {**base, **llm_env(api_key), **(extra or {})}
 
 
 def agent_env(state: dict[str, Any], container: str, broker_log: Path, token: str) -> dict[str, str]:
@@ -440,14 +652,21 @@ def run_round(
 
     paths = round_paths(artifacts, run_id)
     assert_series_writes_nothing_existing(artifacts, [run_id])
+    if formal:
+        assert_round_is_next(artifacts, run_id)
     paths["staging"].mkdir(parents=True)
     paths["state"].write_text(
         json.dumps({"run_id": run_id, "arm": arm, "formal": formal, "state": state},
                    indent=2, sort_keys=True),
         encoding="utf-8",
     )
+    if arm == "legacy":
+        (paths["staging"] / "agent-provenance-not-applicable.json").write_text(
+            json.dumps({**NOT_APPLICABLE_RECORD, "run_id": run_id}, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
 
-    env = {**os.environ, **llm_env(api_key)}
+    env = child_env(dict(os.environ), api_key)
     command = benchmark_command(run_id, arm, dataset, artifacts, extra=extra)
     container = f"sg-s2-broker-{run_id}"
     try:
@@ -464,15 +683,34 @@ def run_round(
             token = secrets.token_urlsafe(24)
             start_broker(state, container, paths["broker_log"], token, api_key)
             wait_for_broker_ready(docker_probe(container))
-            env.update(agent_env(state, container, paths["broker_log"], token))
+            env = child_env(
+                dict(os.environ),
+                api_key,
+                extra=agent_env(state, container, paths["broker_log"], token),
+            )
             command += ["--preflight-receipt", str(paths["receipt"])]
         with paths["stdout_log"].open("w", encoding="utf-8") as log:
-            return subprocess.run(command, cwd=REPO, env=env, stdout=log,
+            code = subprocess.run(command, cwd=REPO, env=env, stdout=log,
                                   stderr=subprocess.STDOUT, check=False).returncode
     finally:
         subprocess.run(["docker", "rm", "-f", container], capture_output=True, check=False)
-        with contextlib.suppress(SeriesError):
-            archive_round(artifacts, run_id)
+
+    # A zero exit code is not enough: run_benchmark also returns 0 after an
+    # interrupt, leaving a partial run behind. Validate before archiving, and let
+    # both failures stop the series instead of being swallowed.
+    if code != 0:
+        mark_round_aborted(artifacts, run_id, f"run_benchmark exited {code}")
+        raise SeriesError(f"{run_id}: run_benchmark exited {code}; round aborted")
+    try:
+        if formal:
+            validate_round_complete(artifacts, run_id, arm)
+        archive_round(artifacts, run_id, arm)
+    except SeriesError as error:
+        mark_round_aborted(artifacts, run_id, str(error))
+        raise
+    with contextlib.suppress(OSError):
+        paths["staging"].rmdir()
+    return code
 
 
 # --------------------------------------------------------------------------- #
@@ -506,17 +744,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                          manifest=manifest, api_key=api_key, formal=False,
                          extra=["--stop-after", str(args.samples)])
 
-    planned = [args.round_id] if args.round_id else list(SERIES)
+    # Only the frozen suffix that still has to run; a completed prefix is left
+    # untouched, and any gap or out-of-order request is rejected below.
+    planned = remaining_rounds(args.artifacts)
+    if args.round_id:
+        assert_round_is_next(args.artifacts, args.round_id)
+        planned = [args.round_id]
     for run_id in planned:
-        arm_for_run_id(run_id)
-    assert_series_writes_nothing_existing(args.artifacts, planned)
+        assert_series_writes_nothing_existing(args.artifacts, [run_id])
     manifest = load_or_create_series_manifest(
         args.artifacts / "s3-series-manifest.json", state
     )
 
     if args.command == "plan":
         print(json.dumps(manifest, indent=2, sort_keys=True))
-        print(f"\nplanned rounds: {', '.join(planned)}")
+        print(f"\nplanned rounds: {', '.join(planned) or '(series already complete)'}")
         return 0
 
     for run_id in planned:
@@ -525,8 +767,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = run_round(run_id, dataset=args.dataset, artifacts=args.artifacts,
                          manifest=manifest, api_key=api_key)
         print(f"=== {run_id} exit {code} {datetime.now(UTC).isoformat()}", flush=True)
-        if code != 0:
-            raise SeriesError(f"{run_id} exited {code}; series stopped, nothing rewritten")
     return 0
 
 

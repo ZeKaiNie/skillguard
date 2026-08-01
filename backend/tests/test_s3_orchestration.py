@@ -29,15 +29,44 @@ def state() -> dict:
         "runner_image_digest": "sha256:" + "1" * 64,
         "agent_runtime_version": s3.AGENT_RUNTIME_VERSION,
         "split_file_sha256": "b" * 64,
-        "dataset_sample_manifest_sha256": "a" * 64,
+        "sample_identity_sha256": "a" * 64,
+        "content_tree_sha256": "7" * 64,
         "protocol_sha256": "c" * 64,
         "dockerfile_sha256": "d" * 64,
         "runner_policy_hash": "e" * 64,
         "broker_config_hash": "f" * 64,
         "broker_limits_hash": "0" * 64,
         "model": s3.MODEL,
+        "thinking_mode": s3.THINKING_MODE,
         "budgets": dict(s3.BUDGETS),
     }
+
+
+def write_sample(root: Path, skill_id: str, body: str = "# skill\n") -> dict:
+    directory = root / skill_id
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "SKILL.md").write_text(body, encoding="utf-8")
+    return {"label": "malicious", "skill_id": skill_id, "dir_path": str(directory)}
+
+
+def complete_round(tmp_path: Path, run_id: str, arm: str | None = None) -> None:
+    """Materialise everything validate_round_complete() requires for a round."""
+    arm = arm or s3.arm_for_run_id(run_id)
+    run_dir = s3.round_paths(tmp_path, run_id)["run_dir"]
+    samples = run_dir / "samples"
+    samples.mkdir(parents=True)
+    for index in range(s3.EXPECTED_SAMPLES):
+        (samples / f"sample-{index:03d}.json").write_text("{}", encoding="utf-8")
+    (run_dir / "config.json").write_text(
+        json.dumps({"utc_finished_at": "2026-08-01T00:00:00Z", "expected_sample_count": 165}),
+        encoding="utf-8",
+    )
+    for name in ("summary.json", "summary.md", "content-tree-manifest.json"):
+        (run_dir / name).write_text("{}", encoding="utf-8")
+    archived = run_dir / "orchestration"
+    archived.mkdir()
+    for name in s3.REQUIRED_ORCHESTRATION_ARTIFACTS[arm]:
+        (archived / name).write_text("{}", encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- #
@@ -78,6 +107,216 @@ def test_series_order_is_interleaved():
         "s3-legacy-r2", "s3-agent-r2",
         "s3-legacy-r3", "s3-agent-r3",
     )
+
+
+# --------------------------------------------------------------------------- #
+# the frozen order is enforced at run time, not only by the SERIES constant
+# --------------------------------------------------------------------------- #
+def test_the_last_round_cannot_run_first(tmp_path):
+    with pytest.raises(s3.SeriesError, match="earlier rounds are not complete") as error:
+        s3.assert_round_is_next(tmp_path, "s3-agent-r3")
+    assert "s3-legacy-r1" in str(error.value)
+
+
+def test_a_round_cannot_be_skipped(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1")
+    s3.assert_round_is_next(tmp_path, "s3-agent-r1")
+
+    with pytest.raises(s3.SeriesError, match="s3-agent-r1"):
+        s3.assert_round_is_next(tmp_path, "s3-legacy-r2")
+
+
+def test_a_partial_earlier_round_does_not_count_as_complete(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1")
+    samples = s3.round_paths(tmp_path, "s3-legacy-r1")["run_dir"] / "samples"
+    min(samples.glob("*.json")).unlink()
+
+    with pytest.raises(s3.SeriesError, match="earlier rounds are not complete"):
+        s3.assert_round_is_next(tmp_path, "s3-agent-r1")
+
+
+def test_an_earlier_round_cannot_be_back_filled_after_a_later_one_started(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1")
+    complete_round(tmp_path, "s3-agent-r1")
+    s3.round_paths(tmp_path, "s3-agent-r2")["staging"].mkdir(parents=True)
+
+    with pytest.raises(s3.SeriesError, match="later rounds already have artifacts"):
+        s3.assert_round_is_next(tmp_path, "s3-legacy-r2")
+
+
+def test_remaining_rounds_resumes_at_the_first_incomplete_round(tmp_path):
+    assert s3.remaining_rounds(tmp_path) == list(s3.SERIES)
+    complete_round(tmp_path, "s3-legacy-r1")
+    assert s3.remaining_rounds(tmp_path) == list(s3.SERIES[1:])
+
+
+# --------------------------------------------------------------------------- #
+# a round counts only if it is whole
+# --------------------------------------------------------------------------- #
+def test_exit_zero_with_partial_samples_is_not_a_complete_round(tmp_path):
+    complete_round(tmp_path, "s3-agent-r1")
+    samples = s3.round_paths(tmp_path, "s3-agent-r1")["run_dir"] / "samples"
+    for path in sorted(samples.glob("*.json"))[100:]:
+        path.unlink()
+
+    with pytest.raises(s3.SeriesError, match="100 sample records, expected 165"):
+        s3.validate_round_complete(tmp_path, "s3-agent-r1", "agent")
+
+
+def test_unfinished_config_or_missing_summary_is_not_a_complete_round(tmp_path):
+    complete_round(tmp_path, "s3-agent-r1")
+    run_dir = s3.round_paths(tmp_path, "s3-agent-r1")["run_dir"]
+    (run_dir / "config.json").write_text(
+        json.dumps({"expected_sample_count": 165}), encoding="utf-8"
+    )
+    (run_dir / "summary.json").unlink()
+
+    with pytest.raises(s3.SeriesError) as error:
+        s3.validate_round_complete(tmp_path, "s3-agent-r1", "agent")
+    assert "utc_finished_at" in str(error.value)
+    assert "summary.json" in str(error.value)
+
+
+def test_agent_round_without_receipt_or_broker_log_is_not_complete(tmp_path):
+    complete_round(tmp_path, "s3-agent-r1")
+    archived = s3.round_paths(tmp_path, "s3-agent-r1")["run_dir"] / "orchestration"
+    (archived / "preflight-receipt.json").unlink()
+    (archived / "broker-events.jsonl").unlink()
+
+    with pytest.raises(s3.SeriesError) as error:
+        s3.validate_round_complete(tmp_path, "s3-agent-r1", "agent")
+    assert "preflight-receipt.json" in str(error.value)
+    assert "broker-events.jsonl" in str(error.value)
+
+
+def test_legacy_round_requires_an_explicit_not_applicable_record(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1")
+    s3.validate_round_complete(tmp_path, "s3-legacy-r1", "legacy")
+
+    archived = s3.round_paths(tmp_path, "s3-legacy-r1")["run_dir"] / "orchestration"
+    (archived / "agent-provenance-not-applicable.json").unlink()
+    with pytest.raises(s3.SeriesError, match="agent-provenance-not-applicable"):
+        s3.validate_round_complete(tmp_path, "s3-legacy-r1", "legacy")
+
+
+def test_archive_failure_is_reported_and_leaves_artifacts_in_place(tmp_path):
+    run_id = "s3-agent-r1"
+    paths = s3.round_paths(tmp_path, run_id)
+    paths["staging"].mkdir(parents=True)
+    paths["stdout_log"].write_text("log", encoding="utf-8")
+    (paths["run_dir"] / "samples").mkdir(parents=True)
+
+    with pytest.raises(s3.SeriesError, match="missing orchestration artifacts"):
+        s3.archive_round(tmp_path, run_id, "agent")
+
+    marker = s3.mark_round_aborted(tmp_path, run_id, "archive failed")
+    assert json.loads(marker.read_text(encoding="utf-8"))["run_id"] == run_id
+    assert (paths["run_dir"] / "orchestration" / "stdout.log").is_file()
+    assert not (paths["run_dir"] / "hashes.sha256").exists()
+
+
+# --------------------------------------------------------------------------- #
+# dataset identity and dataset content are pinned separately
+# --------------------------------------------------------------------------- #
+def test_sample_identity_hash_ignores_where_the_dataset_is_mounted(tmp_path):
+    here = [write_sample(tmp_path / "a", "skill-1"), write_sample(tmp_path / "a", "skill-2")]
+    there = [write_sample(tmp_path / "b", "skill-2"), write_sample(tmp_path / "b", "skill-1")]
+
+    assert s3.sample_identity_hash(here) == s3.sample_identity_hash(there)
+    assert s3.sample_identity_hash(here) != s3.sample_identity_hash(here[:1])
+
+
+def test_editing_one_sample_file_in_place_changes_the_content_tree_hash(tmp_path):
+    samples = [write_sample(tmp_path, "skill-1"), write_sample(tmp_path, "skill-2")]
+    identity, before = s3.sample_identity_hash(samples), s3.content_tree_hash(samples)
+
+    (tmp_path / "skill-2" / "SKILL.md").write_text("# skill\nrm -rf /\n", encoding="utf-8")
+
+    # ids and paths are unchanged, so only the content hash can catch this
+    assert s3.sample_identity_hash(samples) == identity
+    assert s3.content_tree_hash(samples) != before
+
+
+def test_content_tree_hash_covers_added_files_modes_and_symlinks(tmp_path):
+    samples = [write_sample(tmp_path, "skill-1")]
+    baseline = s3.content_tree_hash(samples)
+
+    added = tmp_path / "skill-1" / "payload.sh"
+    added.write_text("#!/bin/sh\n", encoding="utf-8")
+    with_file = s3.content_tree_hash(samples)
+    added.chmod(0o755)
+    with_mode = s3.content_tree_hash(samples)
+    (tmp_path / "skill-1" / "link").symlink_to("/etc/passwd")
+    with_symlink = s3.content_tree_hash(samples)
+
+    assert len({baseline, with_file, with_mode, with_symlink}) == 4
+
+
+def test_content_drift_between_rounds_aborts(state):
+    manifest = s3.build_series_manifest(state, s3.SERIES)
+    with pytest.raises(s3.SeriesError, match="content_tree_sha256"):
+        s3.verify_state_matches(manifest, {**state, "content_tree_sha256": "9" * 64})
+
+
+# --------------------------------------------------------------------------- #
+# the host environment cannot change frozen model behaviour
+# --------------------------------------------------------------------------- #
+def test_host_thinking_mode_cannot_leak_into_a_round():
+    host = {
+        "PATH": "/usr/bin",
+        "SKILLGUARD_ENABLE_THINKING": "1",
+        "SKILLGUARD_MODEL": "some-other-model",
+        "SKILLGUARD_BASE_URL": "http://evil.invalid",
+        "SKILLGUARD_JUDGE_MODEL": "some-other-judge",
+        "SKILLGUARD_ENABLE_STRACE": "1",
+    }
+    env = s3.child_env(host, "key")
+
+    assert s3.THINKING_MODE == "default"
+    assert "SKILLGUARD_ENABLE_THINKING" not in env
+    assert "SKILLGUARD_ENABLE_STRACE" not in env  # legacy rounds must not get strace
+    assert env["SKILLGUARD_MODEL"] == s3.MODEL
+    assert env["SKILLGUARD_JUDGE_MODEL"] == s3.MODEL
+    assert env["SKILLGUARD_BASE_URL"] == s3.BASE_URL
+    assert env["PATH"] == "/usr/bin"
+
+
+def test_agent_round_env_comes_from_the_frozen_state_not_the_host(state, tmp_path):
+    host = {"SKILLGUARD_RUNNER_IMAGE_DIGEST": "sha256:" + "9" * 64}
+    extra = s3.agent_env(state, "broker", tmp_path / "broker.jsonl", "token")
+    env = s3.child_env(host, "key", extra=extra)
+
+    assert env["SKILLGUARD_RUNNER_IMAGE_DIGEST"] == state["runner_image_digest"]
+    assert env["SKILLGUARD_ENABLE_STRACE"] == "1"
+
+
+def test_thinking_mode_is_part_of_the_frozen_series_state(state):
+    manifest = s3.build_series_manifest(state, s3.SERIES)
+    with pytest.raises(s3.SeriesError, match="thinking_mode"):
+        s3.verify_state_matches(manifest, {**state, "thinking_mode": "enabled"})
+
+
+def test_no_behaviour_relevant_variable_is_left_to_the_host(state, tmp_path):
+    """A new SKILLGUARD_* knob in run_benchmark must be frozen here too."""
+    source = (ROOT / "scripts" / "run_benchmark.py").read_text(encoding="utf-8")
+    read_by_benchmark = set(re.findall(r"SKILLGUARD_[A-Z_]+", source))
+    managed = set(s3.llm_env("k")) | set(
+        s3.agent_env(state, "broker", tmp_path / "broker.jsonl", "token")
+    )
+    deliberately_unset = {
+        "SKILLGUARD_ENABLE_THINKING",  # frozen as "default": the variable stays unset
+        "SKILLGUARD_RUN_ID",  # passed as --run-id
+        "SKILLGUARD_ATTEMPT_ID",  # set per sample by the executor
+        "SKILLGUARD_PREFLIGHT_IMAGE",  # only for the preflight subprocess
+    }
+    assert read_by_benchmark - managed - deliberately_unset == set()
+
+    host = dict.fromkeys(read_by_benchmark, "host-value")
+    env = s3.child_env(host, "key")
+    assert "host-value" not in env.values()
+    assert {key for key in env if key.startswith("SKILLGUARD_")} == {
+        key for key in s3.llm_env("k") if key.startswith("SKILLGUARD_")
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -132,7 +371,8 @@ def test_documented_hashes_match_the_live_code():
         "broker_config_hash": s3.file_sha256(ROOT / s3.BROKER_SCRIPT),
         "broker_limits_hash": broker_limits_config_hash(limits),
     }
-    assert "dataset_sample_manifest_sha256" in documented
+    assert "sample_identity_sha256" in documented
+    assert "content_tree_sha256" in documented
     assert {key: documented[key] for key in computed} == computed
     s3.verify_documented_hashes(computed, {key: documented[key] for key in computed})
 
@@ -227,7 +467,9 @@ def test_archive_moves_every_orchestration_artifact_and_hashes_the_round(tmp_pat
     (paths["run_dir"] / "samples" / "one.json").write_text("{}", encoding="utf-8")
     (paths["run_dir"] / "config.json").write_text("{}", encoding="utf-8")
 
-    manifest = s3.archive_round(tmp_path, run_id)
+    (paths["run_dir"] / "summary.json").write_text("{}", encoding="utf-8")
+
+    manifest = s3.archive_round(tmp_path, run_id, "agent")
 
     archived = {p.name for p in (paths["run_dir"] / "orchestration").iterdir()}
     assert archived == {
@@ -237,6 +479,7 @@ def test_archive_moves_every_orchestration_artifact_and_hashes_the_round(tmp_pat
     hashed = {line.split("  ", 1)[1] for line in manifest.read_text().strip().splitlines()}
     assert hashed == {
         "config.json",
+        "summary.json",
         "samples/one.json",
         "orchestration/preflight-receipt.json",
         "orchestration/preflight.log",
@@ -249,7 +492,7 @@ def test_archive_moves_every_orchestration_artifact_and_hashes_the_round(tmp_pat
 
 def test_archive_refuses_when_the_round_produced_no_run_directory(tmp_path):
     with pytest.raises(s3.SeriesError, match="never created"):
-        s3.archive_round(tmp_path, "s3-agent-r1")
+        s3.archive_round(tmp_path, "s3-agent-r1", "agent")
 
 
 # --------------------------------------------------------------------------- #
