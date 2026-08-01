@@ -99,11 +99,23 @@ frozen ones are set, so a stray `SKILLGUARD_ENABLE_THINKING` cannot change model
 behaviour mid-series.
 
 A zero exit code is not accepted as success — `run_benchmark` also returns 0
-after an interrupt. A round counts only once `validate_round_complete()` sees 165
-unique sample records, a `utc_finished_at` marker, the summary and content-tree
-manifest, and every orchestration artifact required for the arm. Validation or
-archiving failures write `ROUND-ABORTED.json`, keep all raw artifacts and stop the
-series; they are never swallowed.
+after an interrupt. Two separate acceptance gates run:
+
+1. `validate_round_output_before_archive()` runs when the child exits 0 and
+   requires 165 parseable sample records whose ids are exactly the frozen split,
+   a `utc_finished_at` marker, the summary and content-tree manifest, and every
+   orchestration artifact required for the arm.
+2. `validate_archived_round()` runs immediately after archiving, and is also the
+   only predicate recovery and ordering use. It additionally requires that no
+   `ROUND-ABORTED.json` exists, that the staging directory is gone, that the
+   required artifacts are in `runs/<id>/orchestration/`, and that
+   `hashes.sha256` exists and still matches the round tree entry for entry, with
+   no file added or removed. A round that merely *looks* finished — aborted,
+   un-archived, unhashed or modified after the fact — is never treated as a
+   completed prefix.
+
+Any validation, archiving or hashing failure writes `ROUND-ABORTED.json`, keeps
+all raw artifacts and stops the series; nothing is swallowed.
 
 The hashes in the table above are re-computed at runtime and compared against
 this file before each round: the protocol card is an assertion about the code,

@@ -49,14 +49,23 @@ def write_sample(root: Path, skill_id: str, body: str = "# skill\n") -> dict:
     return {"label": "malicious", "skill_id": skill_id, "dir_path": str(directory)}
 
 
-def complete_round(tmp_path: Path, run_id: str, arm: str | None = None) -> None:
-    """Materialise everything validate_round_complete() requires for a round."""
+SPLIT_IDS = frozenset(f"sample-{index:03d}" for index in range(s3.EXPECTED_SAMPLES))
+
+
+def rehash(run_dir: Path) -> None:
+    (run_dir / "hashes.sha256").write_text(
+        "\n".join(s3.round_hash_lines(run_dir)) + "\n", encoding="utf-8"
+    )
+
+
+def complete_round(tmp_path: Path, run_id: str, arm: str | None = None) -> Path:
+    """Materialise a round exactly as a successful, archived round looks."""
     arm = arm or s3.arm_for_run_id(run_id)
     run_dir = s3.round_paths(tmp_path, run_id)["run_dir"]
     samples = run_dir / "samples"
     samples.mkdir(parents=True)
-    for index in range(s3.EXPECTED_SAMPLES):
-        (samples / f"sample-{index:03d}.json").write_text("{}", encoding="utf-8")
+    for skill_id in sorted(SPLIT_IDS):
+        (samples / f"{skill_id}.json").write_text("{}", encoding="utf-8")
     (run_dir / "config.json").write_text(
         json.dumps({"utc_finished_at": "2026-08-01T00:00:00Z", "expected_sample_count": 165}),
         encoding="utf-8",
@@ -67,6 +76,8 @@ def complete_round(tmp_path: Path, run_id: str, arm: str | None = None) -> None:
     archived.mkdir()
     for name in s3.REQUIRED_ORCHESTRATION_ARTIFACTS[arm]:
         (archived / name).write_text("{}", encoding="utf-8")
+    rehash(run_dir)
+    return run_dir
 
 
 # --------------------------------------------------------------------------- #
@@ -160,7 +171,7 @@ def test_exit_zero_with_partial_samples_is_not_a_complete_round(tmp_path):
         path.unlink()
 
     with pytest.raises(s3.SeriesError, match="100 sample records, expected 165"):
-        s3.validate_round_complete(tmp_path, "s3-agent-r1", "agent")
+        s3.validate_round_output_before_archive(tmp_path, "s3-agent-r1", "agent")
 
 
 def test_unfinished_config_or_missing_summary_is_not_a_complete_round(tmp_path):
@@ -172,7 +183,7 @@ def test_unfinished_config_or_missing_summary_is_not_a_complete_round(tmp_path):
     (run_dir / "summary.json").unlink()
 
     with pytest.raises(s3.SeriesError) as error:
-        s3.validate_round_complete(tmp_path, "s3-agent-r1", "agent")
+        s3.validate_round_output_before_archive(tmp_path, "s3-agent-r1", "agent")
     assert "utc_finished_at" in str(error.value)
     assert "summary.json" in str(error.value)
 
@@ -184,19 +195,100 @@ def test_agent_round_without_receipt_or_broker_log_is_not_complete(tmp_path):
     (archived / "broker-events.jsonl").unlink()
 
     with pytest.raises(s3.SeriesError) as error:
-        s3.validate_round_complete(tmp_path, "s3-agent-r1", "agent")
+        s3.validate_round_output_before_archive(tmp_path, "s3-agent-r1", "agent")
     assert "preflight-receipt.json" in str(error.value)
     assert "broker-events.jsonl" in str(error.value)
 
 
 def test_legacy_round_requires_an_explicit_not_applicable_record(tmp_path):
-    complete_round(tmp_path, "s3-legacy-r1")
-    s3.validate_round_complete(tmp_path, "s3-legacy-r1", "legacy")
+    run_dir = complete_round(tmp_path, "s3-legacy-r1")
+    s3.validate_round_output_before_archive(tmp_path, "s3-legacy-r1", "legacy")
 
-    archived = s3.round_paths(tmp_path, "s3-legacy-r1")["run_dir"] / "orchestration"
-    (archived / "agent-provenance-not-applicable.json").unlink()
+    (run_dir / "orchestration" / "agent-provenance-not-applicable.json").unlink()
+    rehash(run_dir)
     with pytest.raises(s3.SeriesError, match="agent-provenance-not-applicable"):
-        s3.validate_round_complete(tmp_path, "s3-legacy-r1", "legacy")
+        s3.validate_round_output_before_archive(tmp_path, "s3-legacy-r1", "legacy")
+
+
+# --------------------------------------------------------------------------- #
+# recovery only accepts an archived, attested, unmodified round
+# --------------------------------------------------------------------------- #
+def test_an_aborted_round_is_never_a_complete_prefix(tmp_path):
+    run_dir = complete_round(tmp_path, "s3-legacy-r1")
+    s3.mark_round_aborted(tmp_path, "s3-legacy-r1", "platform restart")
+    rehash(run_dir)  # even a re-hashed, otherwise complete-looking round
+
+    assert not s3.round_is_complete(tmp_path, "s3-legacy-r1")
+    assert s3.remaining_rounds(tmp_path) == list(s3.SERIES)
+    with pytest.raises(s3.SeriesError, match="earlier rounds are not complete"):
+        s3.assert_round_is_next(tmp_path, "s3-agent-r1")
+
+
+def test_artifacts_left_in_staging_are_not_a_complete_prefix(tmp_path):
+    run_dir = complete_round(tmp_path, "s3-legacy-r1")
+    s3.round_paths(tmp_path, "s3-legacy-r1")["stdout_log"].parent.mkdir(parents=True)
+    s3.round_paths(tmp_path, "s3-legacy-r1")["stdout_log"].write_text("x", encoding="utf-8")
+
+    with pytest.raises(s3.SeriesError, match="was not archived"):
+        s3.validate_archived_round(tmp_path, "s3-legacy-r1", "legacy")
+    assert run_dir.is_dir()
+
+
+def test_missing_or_corrupt_hash_manifest_blocks_the_next_round(tmp_path):
+    run_dir = complete_round(tmp_path, "s3-legacy-r1")
+    manifest = run_dir / "hashes.sha256"
+    manifest.unlink()
+    with pytest.raises(s3.SeriesError, match="missing hashes.sha256"):
+        s3.validate_archived_round(tmp_path, "s3-legacy-r1", "legacy")
+
+    manifest.write_text(f"{'0' * 64}  config.json\n", encoding="utf-8")
+    with pytest.raises(s3.SeriesError) as error:
+        s3.validate_archived_round(tmp_path, "s3-legacy-r1", "legacy")
+    assert "config.json was modified after archiving" in str(error.value)
+    assert "summary.json is not covered by hashes.sha256" in str(error.value)
+
+
+def test_a_sample_edited_after_archiving_fails_hash_verification(tmp_path):
+    run_dir = complete_round(tmp_path, "s3-agent-r1")
+    s3.validate_archived_round(tmp_path, "s3-agent-r1", "agent", expected_ids=SPLIT_IDS)
+
+    edited = run_dir / "samples" / "sample-004.json"
+    edited.write_text('{"decision": "allow"}', encoding="utf-8")
+
+    with pytest.raises(s3.SeriesError, match="samples/sample-004.json was modified"):
+        s3.validate_archived_round(tmp_path, "s3-agent-r1", "agent", expected_ids=SPLIT_IDS)
+
+
+def test_extra_or_deleted_files_after_archiving_fail_verification(tmp_path):
+    run_dir = complete_round(tmp_path, "s3-agent-r1")
+    (run_dir / "orchestration" / "note.txt").write_text("added later", encoding="utf-8")
+    (run_dir / "summary.md").unlink()
+
+    with pytest.raises(s3.SeriesError) as error:
+        s3.validate_archived_round(tmp_path, "s3-agent-r1", "agent")
+    assert "orchestration/note.txt is not covered by hashes.sha256" in str(error.value)
+    assert "summary.md is in hashes.sha256 but missing from the round" in str(error.value)
+
+
+def test_wrong_sample_ids_or_unparseable_records_fail_verification(tmp_path):
+    run_dir = complete_round(tmp_path, "s3-agent-r1")
+    renamed = run_dir / "samples" / "sample-000.json"
+    renamed.rename(run_dir / "samples" / "not-in-the-split.json")
+    (run_dir / "samples" / "sample-001.json").write_text("{oops", encoding="utf-8")
+    rehash(run_dir)
+
+    with pytest.raises(s3.SeriesError) as error:
+        s3.validate_archived_round(tmp_path, "s3-agent-r1", "agent", expected_ids=SPLIT_IDS)
+    assert "sample ids do not match the frozen split" in str(error.value)
+    assert "unparseable sample records" in str(error.value)
+
+
+def test_a_correctly_archived_round_passes_and_unblocks_the_next_one(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1")
+    s3.validate_archived_round(tmp_path, "s3-legacy-r1", "legacy", expected_ids=SPLIT_IDS)
+
+    assert s3.remaining_rounds(tmp_path, expected_ids=SPLIT_IDS) == list(s3.SERIES[1:])
+    s3.assert_round_is_next(tmp_path, "s3-agent-r1", expected_ids=SPLIT_IDS)
 
 
 def test_archive_failure_is_reported_and_leaves_artifacts_in_place(tmp_path):

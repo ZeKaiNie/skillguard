@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -129,6 +129,11 @@ def assert_series_writes_nothing_existing(artifacts: Path, run_ids: Sequence[str
 # --------------------------------------------------------------------------- #
 # dataset identity and content
 # --------------------------------------------------------------------------- #
+def split_sample_ids(dataset: Path) -> set[str]:
+    """The skill ids the frozen split selects; record file names must match exactly."""
+    return {sample["skill_id"] for sample in load_split_samples(dataset, REPO / SPLIT_FILE)}
+
+
 def sample_identity_hash(samples: Sequence[dict[str, Any]]) -> str:
     """Which samples are selected, independent of where the dataset is mounted."""
     lines = sorted(f"{sample['label']}\t{sample['skill_id']}" for sample in samples)
@@ -357,6 +362,7 @@ REQUIRED_ORCHESTRATION_ARTIFACTS = {
         "agent-provenance-not-applicable.json",
     ),
 }
+ABORT_MARKER = "ROUND-ABORTED.json"
 NOT_APPLICABLE_RECORD = {
     "schema": "skillguard/s3-agent-provenance-not-applicable/1",
     "reason": (
@@ -369,62 +375,150 @@ NOT_APPLICABLE_RECORD = {
 }
 
 
-def validate_round_complete(artifacts: Path, run_id: str, arm: str) -> None:
-    """A round counts only if it produced a whole, finished, attested result.
-
-    run_benchmark returns 0 on KeyboardInterrupt as well, so a zero exit code is
-    not evidence that all 165 samples ran.
-    """
-    paths = round_paths(artifacts, run_id)
-    run_dir, staging = paths["run_dir"], paths["staging"]
+def _validate_run_outputs(
+    run_dir: Path, expected_ids: Collection[str] | None
+) -> list[str]:
+    """The parts of a round that run_benchmark itself produces."""
     problems: list[str] = []
-    if not run_dir.is_dir():
-        raise SeriesError(f"{run_id}: {run_dir} was never created")
-
-    samples = sorted((run_dir / "samples").glob("*.json")) if (run_dir / "samples").is_dir() else []
+    sample_dir = run_dir / "samples"
+    samples = sorted(sample_dir.glob("*.json")) if sample_dir.is_dir() else []
     if len(samples) != EXPECTED_SAMPLES:
         problems.append(f"{len(samples)} sample records, expected {EXPECTED_SAMPLES}")
-    ids = {path.stem for path in samples}
-    if len(ids) != len(samples):
-        problems.append("duplicate sample record ids")
+    unreadable = []
+    for path in samples:
+        try:
+            json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            unreadable.append(path.name)
+    if unreadable:
+        problems.append(f"unparseable sample records: {sorted(unreadable)[:5]}")
+    if expected_ids is not None:
+        found = {path.stem for path in samples}
+        missing, unexpected = set(expected_ids) - found, found - set(expected_ids)
+        if missing or unexpected:
+            problems.append(
+                f"sample ids do not match the frozen split "
+                f"(missing {sorted(missing)[:5]}, unexpected {sorted(unexpected)[:5]})"
+            )
 
     config_path = run_dir / "config.json"
     if not config_path.is_file():
         problems.append("missing config.json")
     else:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            problems.append("config.json is unreadable")
+            config = {}
         if not config.get("utc_finished_at"):
             problems.append("config.json has no utc_finished_at marker")
         if config.get("expected_sample_count") != EXPECTED_SAMPLES:
-            problems.append(
-                f"config expected_sample_count={config.get('expected_sample_count')}"
-            )
+            problems.append(f"config expected_sample_count={config.get('expected_sample_count')}")
     for name in ("summary.json", "summary.md", "content-tree-manifest.json"):
         if not (run_dir / name).is_file():
             problems.append(f"missing {name}")
+    return problems
 
-    archived = run_dir / "orchestration"
+
+def validate_round_output_before_archive(
+    artifacts: Path,
+    run_id: str,
+    arm: str,
+    *,
+    expected_ids: Collection[str] | None = None,
+) -> None:
+    """Accept a finished child process only if it produced a whole round.
+
+    run_benchmark also returns 0 after an interrupt, so exit code 0 is not
+    evidence that all 165 samples ran. Orchestration artifacts may still be in
+    staging at this point; archiving happens after this passes.
+    """
+    paths = round_paths(artifacts, run_id)
+    run_dir, staging = paths["run_dir"], paths["staging"]
+    if not run_dir.is_dir():
+        raise SeriesError(f"{run_id}: {run_dir} was never created")
+    problems = _validate_run_outputs(run_dir, expected_ids)
     for name in REQUIRED_ORCHESTRATION_ARTIFACTS[arm]:
-        if not (staging / name).is_file() and not (archived / name).is_file():
+        if not (staging / name).is_file() and not (run_dir / "orchestration" / name).is_file():
             problems.append(f"missing orchestration artifact {name}")
-
     if problems:
         raise SeriesError(f"{run_id} is not a complete round:\n  " + "\n  ".join(problems))
 
 
-def round_is_complete(artifacts: Path, run_id: str) -> bool:
+def validate_archived_round(
+    artifacts: Path,
+    run_id: str,
+    arm: str,
+    *,
+    expected_ids: Collection[str] | None = None,
+) -> None:
+    """Accept a round as done only if it is archived, attested and unmodified.
+
+    This is the predicate recovery and ordering use: looking finished is not
+    enough, the round must carry a hash manifest that still matches its tree.
+    """
+    paths = round_paths(artifacts, run_id)
+    run_dir, staging = paths["run_dir"], paths["staging"]
+    if not run_dir.is_dir():
+        raise SeriesError(f"{run_id}: {run_dir} was never created")
+    problems = _validate_run_outputs(run_dir, expected_ids)
+
+    for marker in (run_dir / ABORT_MARKER, staging / ABORT_MARKER):
+        if marker.exists():
+            problems.append(f"{ABORT_MARKER} present: the round was aborted")
+    if staging.exists():
+        problems.append(f"orchestration staging {staging} still exists; round was not archived")
+
+    archived = run_dir / "orchestration"
+    for name in REQUIRED_ORCHESTRATION_ARTIFACTS[arm]:
+        if not (archived / name).is_file():
+            problems.append(f"orchestration artifact {name} is not archived")
+
+    manifest = run_dir / "hashes.sha256"
+    if not manifest.is_file():
+        problems.append("missing hashes.sha256")
+    else:
+        recorded = dict(
+            reversed(line.split("  ", 1))
+            for line in manifest.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+        current = dict(reversed(line.split("  ", 1)) for line in round_hash_lines(run_dir))
+        for name in sorted(set(recorded) | set(current)):
+            if name not in recorded:
+                problems.append(f"{name} is not covered by hashes.sha256")
+            elif name not in current:
+                problems.append(f"{name} is in hashes.sha256 but missing from the round")
+            elif recorded[name] != current[name]:
+                problems.append(f"{name} was modified after archiving")
+
+    if problems:
+        raise SeriesError(f"{run_id} is not a complete archived round:\n  " + "\n  ".join(problems))
+
+
+def round_is_complete(
+    artifacts: Path, run_id: str, *, expected_ids: Collection[str] | None = None
+) -> bool:
     try:
-        validate_round_complete(artifacts, run_id, arm_for_run_id(run_id))
+        validate_archived_round(
+            artifacts, run_id, arm_for_run_id(run_id), expected_ids=expected_ids
+        )
     except SeriesError:
         return False
     return True
 
 
-def assert_round_is_next(artifacts: Path, run_id: str) -> None:
+def assert_round_is_next(
+    artifacts: Path, run_id: str, *, expected_ids: Collection[str] | None = None
+) -> None:
     """Enforce L1 -> A1 -> L2 -> A2 -> L3 -> A3 at run time, not just in a constant."""
     arm_for_run_id(run_id)
     index = SERIES.index(run_id)
-    incomplete = [rid for rid in SERIES[:index] if not round_is_complete(artifacts, rid)]
+    incomplete = [
+        rid
+        for rid in SERIES[:index]
+        if not round_is_complete(artifacts, rid, expected_ids=expected_ids)
+    ]
     if incomplete:
         raise SeriesError(
             f"{run_id} cannot start: earlier rounds are not complete: {incomplete}"
@@ -438,11 +532,13 @@ def assert_round_is_next(artifacts: Path, run_id: str) -> None:
         )
 
 
-def remaining_rounds(artifacts: Path) -> list[str]:
+def remaining_rounds(
+    artifacts: Path, *, expected_ids: Collection[str] | None = None
+) -> list[str]:
     """The frozen suffix that still has to run, starting at the first incomplete round."""
     complete_prefix = 0
     for run_id in SERIES:
-        if not round_is_complete(artifacts, run_id):
+        if not round_is_complete(artifacts, run_id, expected_ids=expected_ids):
             break
         complete_prefix += 1
     return list(SERIES[complete_prefix:])
@@ -457,6 +553,11 @@ def hash_tree(root: Path) -> list[str]:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         lines.append(f"{digest}  {path.relative_to(root).as_posix()}")
     return lines
+
+
+def round_hash_lines(run_dir: Path) -> list[str]:
+    """Everything the round's hash manifest covers: itself is the only exclusion."""
+    return [line for line in hash_tree(run_dir) if not line.endswith("  hashes.sha256")]
 
 
 def archive_round(artifacts: Path, run_id: str, arm: str) -> Path:
@@ -484,11 +585,7 @@ def archive_round(artifacts: Path, run_id: str, arm: str) -> Path:
     if missing:
         raise SeriesError(f"{run_id}: {arm} round is missing orchestration artifacts {missing}")
     manifest = run_dir / "hashes.sha256"
-    manifest.write_text(
-        "\n".join(line for line in hash_tree(run_dir) if not line.endswith("hashes.sha256"))
-        + "\n",
-        encoding="utf-8",
-    )
+    manifest.write_text("\n".join(round_hash_lines(run_dir)) + "\n", encoding="utf-8")
     with contextlib.suppress(OSError):
         staging.rmdir()
     return manifest
@@ -499,7 +596,7 @@ def mark_round_aborted(artifacts: Path, run_id: str, reason: str) -> Path:
     paths = round_paths(artifacts, run_id)
     target = paths["run_dir"] if paths["run_dir"].is_dir() else paths["staging"]
     target.mkdir(parents=True, exist_ok=True)
-    marker = target / "ROUND-ABORTED.json"
+    marker = target / ABORT_MARKER
     marker.write_text(
         json.dumps(
             {
@@ -646,6 +743,7 @@ def run_round(
             "the protocol is frozen in scripts/s3_orchestrate.py"
         )
     arm = arm_for_run_id(run_id) if formal else ("legacy" if "legacy" in run_id else "agent")
+    expected_ids = split_sample_ids(dataset) if formal else None
     state = collect_state(dataset)
     verify_state_matches(manifest, state)
     verify_documented_hashes(state, documented_hashes((REPO / PROTOCOL_FILE).read_text("utf-8")))
@@ -653,7 +751,7 @@ def run_round(
     paths = round_paths(artifacts, run_id)
     assert_series_writes_nothing_existing(artifacts, [run_id])
     if formal:
-        assert_round_is_next(artifacts, run_id)
+        assert_round_is_next(artifacts, run_id, expected_ids=expected_ids)
     paths["staging"].mkdir(parents=True)
     paths["state"].write_text(
         json.dumps({"run_id": run_id, "arm": arm, "formal": formal, "state": state},
@@ -703,13 +801,16 @@ def run_round(
         raise SeriesError(f"{run_id}: run_benchmark exited {code}; round aborted")
     try:
         if formal:
-            validate_round_complete(artifacts, run_id, arm)
+            validate_round_output_before_archive(
+                artifacts, run_id, arm, expected_ids=expected_ids
+            )
         archive_round(artifacts, run_id, arm)
-    except SeriesError as error:
-        mark_round_aborted(artifacts, run_id, str(error))
+        if formal:
+            validate_archived_round(artifacts, run_id, arm, expected_ids=expected_ids)
+    except Exception as error:  # marker is best effort; the error is always re-raised
+        with contextlib.suppress(OSError):
+            mark_round_aborted(artifacts, run_id, f"{type(error).__name__}: {error}")
         raise
-    with contextlib.suppress(OSError):
-        paths["staging"].rmdir()
     return code
 
 
@@ -746,9 +847,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Only the frozen suffix that still has to run; a completed prefix is left
     # untouched, and any gap or out-of-order request is rejected below.
-    planned = remaining_rounds(args.artifacts)
+    expected_ids = split_sample_ids(args.dataset)
+    planned = remaining_rounds(args.artifacts, expected_ids=expected_ids)
     if args.round_id:
-        assert_round_is_next(args.artifacts, args.round_id)
+        assert_round_is_next(args.artifacts, args.round_id, expected_ids=expected_ids)
         planned = [args.round_id]
     for run_id in planned:
         assert_series_writes_nothing_existing(args.artifacts, [run_id])
