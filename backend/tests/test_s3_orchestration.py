@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -58,18 +59,30 @@ def rehash(run_dir: Path) -> None:
     )
 
 
+FROZEN_STATE = {
+    "commit_sha": "c" * 40,
+    "runner_image_digest": "sha256:" + "a" * 64,
+    "content_tree_sha256": "7" * 64,
+    "protocol_sha256": "c" * 64,
+}
+
+
+def attempt_payload(run_id: str, arm: str, attempt_id: str) -> dict:
+    return {
+        "schema": s3.ATTEMPT_SCHEMA,
+        "attempt_id": attempt_id,
+        "run_id": run_id,
+        "arm": arm,
+        "formal": True,
+        "boot_id": "boot-0",
+        "host_id": "host-0",
+        "pid": 4242,
+        "state": dict(FROZEN_STATE),
+    }
+
+
 def attempt_record(run_id: str, arm: str, attempt_id: str) -> str:
-    return json.dumps(
-        {
-            "schema": s3.ATTEMPT_SCHEMA,
-            "attempt_id": attempt_id,
-            "run_id": run_id,
-            "arm": arm,
-            "formal": True,
-            "boot_id": "boot-0",
-            "pid": 4242,
-        }
-    )
+    return json.dumps(attempt_payload(run_id, arm, attempt_id))
 
 
 def complete_round(
@@ -96,12 +109,28 @@ def complete_round(
         (run_dir / name).write_text("{}", encoding="utf-8")
     archived = run_dir / "orchestration"
     archived.mkdir()
+    round_state = json.dumps(
+        {
+            "run_id": run_id,
+            "attempt_id": attempt_id,
+            "arm": arm,
+            "formal": True,
+            "state": dict(FROZEN_STATE),
+        }
+    )
     for name in s3.REQUIRED_ORCHESTRATION_ARTIFACTS[arm]:
-        payload = attempt_record(run_id, arm, attempt_id) if name == s3.ATTEMPT_FILE else "{}"
+        payload = "{}"
+        if name == s3.ATTEMPT_FILE:
+            payload = attempt_record(run_id, arm, attempt_id)
+        elif name == "round-state.json":
+            payload = round_state
         (archived / name).write_text(payload, encoding="utf-8")
     rehash(run_dir)
     if ledger:
-        s3.append_ledger(tmp_path, "attempt-started", attempt_id=attempt_id, run_id=run_id, arm=arm)
+        s3.append_ledger(
+            tmp_path, "attempt-started", attempt_id=attempt_id, run_id=run_id, arm=arm,
+            **FROZEN_STATE,
+        )
         s3.append_ledger(
             tmp_path, "attempt-completed", attempt_id=attempt_id, run_id=run_id, arm=arm
         )
@@ -632,11 +661,25 @@ def test_runner_image_is_pinned_by_digest_and_checksum():
 # --------------------------------------------------------------------------- #
 # attempts: one round id, many executions, exactly one canonical
 # --------------------------------------------------------------------------- #
-def dead_attempt(tmp_path: Path, run_id: str, samples: int = 29) -> str:
+GONE_BOOT = "boot-of-a-host-that-is-gone"
+
+
+def dead_attempt(
+    tmp_path: Path,
+    run_id: str,
+    samples: int = 29,
+    *,
+    boot: str = GONE_BOOT,
+    host: str = "host-0",
+) -> str:
     """An execution the host killed mid-round: records on disk, nothing archived."""
     arm = s3.arm_for_run_id(run_id)
     attempt_id = s3.new_attempt_id(run_id)
     paths = s3.round_paths(tmp_path, run_id)
+    s3.append_ledger(
+        tmp_path, "attempt-started", attempt_id=attempt_id, run_id=run_id, arm=arm,
+        pid=4242, boot_id=boot, host_id=host, **FROZEN_STATE,
+    )
     sample_dir = paths["run_dir"] / "samples"
     sample_dir.mkdir(parents=True)
     for skill_id in sorted(SPLIT_IDS)[:samples]:
@@ -646,23 +689,10 @@ def dead_attempt(tmp_path: Path, run_id: str, samples: int = 29) -> str:
     )
     paths["staging"].mkdir(parents=True)
     paths["attempt"].write_text(
-        json.dumps(
-            {
-                "schema": s3.ATTEMPT_SCHEMA,
-                "attempt_id": attempt_id,
-                "run_id": run_id,
-                "arm": arm,
-                "boot_id": "boot-of-a-host-that-is-gone",
-                "pid": 4242,
-            }
-        ),
+        json.dumps({**attempt_payload(run_id, arm, attempt_id), "boot_id": boot, "host_id": host}),
         encoding="utf-8",
     )
     paths["stdout_log"].write_text("[deep 29/165]\n", encoding="utf-8")
-    s3.append_ledger(
-        tmp_path, "attempt-started", attempt_id=attempt_id, run_id=run_id, arm=arm,
-        pid=4242,
-    )
     return attempt_id
 
 
@@ -677,11 +707,10 @@ def test_the_ledger_is_chained_and_rejects_a_silently_edited_record(tmp_path):
     s3.append_ledger(tmp_path, "attempt-completed", attempt_id="a1", run_id="s3-legacy-r1")
     assert len(s3.verify_ledger(tmp_path)) == 2
 
-    path = s3.ledger_path(tmp_path)
-    first, second = path.read_text(encoding="utf-8").splitlines()
-    record = json.loads(first)
+    path = s3.ledger_event_path(tmp_path, 0)
+    record = json.loads(path.read_text(encoding="utf-8"))
     record["run_id"] = "s3-agent-r3"
-    path.write_text(json.dumps(record, sort_keys=True) + "\n" + second + "\n", encoding="utf-8")
+    path.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
 
     with pytest.raises(s3.SeriesError, match="record_sha256 does not match"):
         s3.verify_ledger(tmp_path)
@@ -690,11 +719,39 @@ def test_the_ledger_is_chained_and_rejects_a_silently_edited_record(tmp_path):
 def test_the_ledger_rejects_a_dropped_record(tmp_path):
     s3.append_ledger(tmp_path, "attempt-started", attempt_id="a1", run_id="s3-legacy-r1")
     s3.append_ledger(tmp_path, "attempt-started", attempt_id="a2", run_id="s3-agent-r1")
-    path = s3.ledger_path(tmp_path)
-    path.write_text(path.read_text(encoding="utf-8").splitlines()[1] + "\n", encoding="utf-8")
+    s3.ledger_event_path(tmp_path, 0).unlink()
 
     with pytest.raises(s3.SeriesError, match="seq is"):
         s3.verify_ledger(tmp_path)
+
+
+def test_the_ledger_head_catches_a_removed_last_event(tmp_path):
+    """The chain alone cannot see a missing tail, so the head is anchored apart."""
+    s3.append_ledger(tmp_path, "attempt-started", attempt_id="a1", run_id="s3-legacy-r1")
+    s3.append_ledger(tmp_path, "attempt-completed", attempt_id="a1", run_id="s3-legacy-r1")
+    s3.ledger_event_path(tmp_path, 1).unlink()
+
+    with pytest.raises(s3.SeriesError, match="tail was truncated"):
+        s3.verify_ledger(tmp_path)
+
+
+def test_a_host_stop_between_publishing_an_event_and_anchoring_the_head_is_repairable(tmp_path):
+    """The one crash window the ledger has: an event exists, the head still lags."""
+    s3.append_ledger(tmp_path, "attempt-started", attempt_id="a1", run_id="s3-legacy-r1")
+    head = json.loads(s3.ledger_head_path(tmp_path).read_text(encoding="utf-8"))
+    s3.append_ledger(tmp_path, "attempt-completed", attempt_id="a1", run_id="s3-legacy-r1")
+    s3.ledger_head_path(tmp_path).write_text(json.dumps(head), encoding="utf-8")
+
+    assert len(s3.verify_ledger(tmp_path)) == 2
+    s3.repair_ledger_head(tmp_path)
+    assert json.loads(s3.ledger_head_path(tmp_path).read_text(encoding="utf-8"))["seq"] == 1
+
+
+def test_an_unpublished_temporary_event_is_never_read_as_a_record(tmp_path):
+    s3.append_ledger(tmp_path, "attempt-started", attempt_id="a1", run_id="s3-legacy-r1")
+    (s3.ledger_path(tmp_path) / ".000001.json.dead.tmp").write_text("{", encoding="utf-8")
+
+    assert len(s3.verify_ledger(tmp_path)) == 1
 
 
 def test_an_archived_round_must_name_the_attempt_that_produced_it(tmp_path):
@@ -771,11 +828,56 @@ def test_quarantine_refuses_a_reason_that_is_not_an_infrastructure_failure(tmp_p
 
 def test_quarantine_refuses_while_the_attempt_is_still_running(tmp_path):
     # the ledger entry carries this host's boot id, so the attempt may still own the round
-    dead_attempt(tmp_path, "s3-legacy-r1")
+    dead_attempt(tmp_path, "s3-legacy-r1", boot=s3.boot_id())
 
     with pytest.raises(s3.SeriesError, match="still running"):
         s3.recover_round(
             tmp_path, "s3-legacy-r1", reason="vm-restart", alive=lambda pid: pid == 4242
+        )
+    assert (tmp_path / "runs" / "s3-legacy-r1").is_dir()
+
+
+def test_vm_restart_is_refused_when_the_host_never_restarted(tmp_path):
+    """The reason is a claim about the host, so the boot id has to corroborate it."""
+    dead_attempt(tmp_path, "s3-legacy-r1", boot=s3.boot_id())
+
+    with pytest.raises(s3.SeriesError, match="the host did not restart"):
+        s3.recover_round(
+            tmp_path, "s3-legacy-r1", reason="vm-restart", expected_ids=SPLIT_IDS,
+            alive=lambda pid: False,
+        )
+    assert (tmp_path / "runs" / "s3-legacy-r1").is_dir()
+
+
+def test_an_infrastructure_reason_other_than_a_restart_needs_filed_evidence(tmp_path):
+    dead_attempt(tmp_path, "s3-legacy-r1")
+
+    with pytest.raises(s3.SeriesError, match="requires --evidence"):
+        s3.recover_round(
+            tmp_path, "s3-legacy-r1", reason="host-disk-failure", expected_ids=SPLIT_IDS
+        )
+
+    evidence = tmp_path / "disk.json"
+    evidence.write_text(json.dumps({"dmesg": "I/O error, dev sda"}), encoding="utf-8")
+    state = s3.recover_round(
+        tmp_path, "s3-legacy-r1", reason="host-disk-failure", evidence=evidence,
+        expected_ids=SPLIT_IDS,
+    )
+
+    assert state["evidence"]["sha256"] == hashlib.sha256(evidence.read_bytes()).hexdigest()
+    quarantined = [r for r in s3.verify_ledger(tmp_path) if r["event"] == "attempt-quarantined"]
+    assert quarantined[0]["evidence_sha256"] == state["evidence"]["sha256"]
+
+
+def test_a_recorded_non_infrastructure_failure_cannot_be_relabelled_as_a_restart(tmp_path):
+    attempt_id = dead_attempt(tmp_path, "s3-legacy-r1")
+    s3.record_attempt_abort(
+        tmp_path, attempt_id, "s3-legacy-r1", "legacy", "judge_unavailable", formal=True
+    )
+
+    with pytest.raises(s3.SeriesError, match="cannot be relabelled"):
+        s3.recover_round(
+            tmp_path, "s3-legacy-r1", reason="vm-restart", expected_ids=SPLIT_IDS
         )
     assert (tmp_path / "runs" / "s3-legacy-r1").is_dir()
 
@@ -838,11 +940,21 @@ def test_quarantine_stops_when_a_half_moved_path_exists_in_both_places(tmp_path)
 
 
 def test_the_frozen_retry_limit_stops_a_fourth_attempt(tmp_path):
-    for _ in range(s3.MAX_ATTEMPTS_PER_ROUND):
-        dead_attempt(tmp_path, "s3-legacy-r1")
+    # each attempt on a different machine, so only the attempt limit can stop it
+    for index in range(s3.MAX_ATTEMPTS_PER_ROUND):
+        dead_attempt(tmp_path, "s3-legacy-r1", host=f"host-{index}")
         s3.recover_round(tmp_path, "s3-legacy-r1", reason="vm-restart", expected_ids=SPLIT_IDS)
 
     with pytest.raises(s3.SeriesError, match=f"limit {s3.MAX_ATTEMPTS_PER_ROUND}"):
+        s3.assert_retry_allowed(tmp_path, "s3-legacy-r1")
+
+
+def test_two_consecutive_failures_on_this_host_require_migrating_the_series(tmp_path):
+    for _ in range(s3.CONSECUTIVE_HOST_FAILURES):
+        dead_attempt(tmp_path, "s3-legacy-r1", host=s3.host_id())
+        s3.recover_round(tmp_path, "s3-legacy-r1", reason="vm-restart", expected_ids=SPLIT_IDS)
+
+    with pytest.raises(s3.SeriesError, match="requires another host"):
         s3.assert_retry_allowed(tmp_path, "s3-legacy-r1")
 
 
@@ -869,8 +981,113 @@ def test_a_non_infrastructure_abort_leaves_the_round_blocked(tmp_path):
         s3.recover_round(tmp_path, "s3-legacy-r1", reason="judge_unavailable")
 
 
+# --------------------------------------------------------------------------- #
+# a host stop at any write boundary must stay recoverable without hand edits
+# --------------------------------------------------------------------------- #
+def test_an_attempt_that_died_before_writing_any_artifact_is_still_recoverable(tmp_path):
+    """The ledger entry is written first, so even a zero-byte attempt is known."""
+    attempt_id = s3.new_attempt_id("s3-legacy-r1")
+    s3.append_ledger(
+        tmp_path, "attempt-started", attempt_id=attempt_id, run_id="s3-legacy-r1",
+        arm="legacy", pid=4242, boot_id=GONE_BOOT, host_id="host-0", **FROZEN_STATE,
+    )
+
+    with pytest.raises(s3.SeriesError, match="unresolved attempt"):
+        s3.assert_retry_allowed(tmp_path, "s3-legacy-r1")
+    state = s3.recover_round(
+        tmp_path, "s3-legacy-r1", reason="vm-restart", expected_ids=SPLIT_IDS
+    )
+
+    assert state["status"] == "complete"
+    assert state["file_count"] == 0
+    s3.assert_retry_allowed(tmp_path, "s3-legacy-r1")
+
+
+def test_an_attempt_that_died_after_staging_but_before_any_sample_is_recoverable(tmp_path):
+    attempt_id = dead_attempt(tmp_path, "s3-legacy-r1", samples=0)
+
+    s3.recover_round(tmp_path, "s3-legacy-r1", reason="vm-restart", expected_ids=SPLIT_IDS)
+
+    quarantine = s3.quarantine_dir(tmp_path, "s3-legacy-r1", attempt_id)
+    assert (quarantine / "orchestration" / "s3-legacy-r1" / s3.ATTEMPT_FILE).is_file()
+    s3.assert_retry_allowed(tmp_path, "s3-legacy-r1")
+
+
+def test_a_round_archived_just_before_the_host_stopped_can_be_finalized(tmp_path):
+    """Archiving and recording completion cannot be atomic; finalize closes the gap."""
+    attempt_id = "s3-legacy-r1-att-20260801T000000Z-cafebabe"
+    complete_round(tmp_path, "s3-legacy-r1")
+    s3.append_ledger(
+        tmp_path, "attempt-started", attempt_id=attempt_id, run_id="s3-legacy-r1",
+        arm="legacy", **FROZEN_STATE,
+    )
+
+    with pytest.raises(s3.SeriesError, match="finalize --round s3-legacy-r1"):
+        s3.verify_ledger_matches_rounds(tmp_path, expected_ids=SPLIT_IDS)
+
+    record = s3.finalize_round(tmp_path, "s3-legacy-r1", expected_ids=SPLIT_IDS)
+    assert record["attempt_id"] == attempt_id
+    s3.verify_ledger_matches_rounds(tmp_path, expected_ids=SPLIT_IDS)
+
+    # running it again records nothing: the round is already canonical
+    assert s3.finalize_round(tmp_path, "s3-legacy-r1", expected_ids=SPLIT_IDS) == record
+    completed = [r for r in s3.verify_ledger(tmp_path) if r["event"] == "attempt-completed"]
+    assert len(completed) == 1
+
+
+def test_finalize_refuses_a_round_whose_archive_no_longer_verifies(tmp_path):
+    attempt_id = "s3-legacy-r1-att-20260801T000000Z-cafebabe"
+    run_dir = complete_round(tmp_path, "s3-legacy-r1")
+    s3.append_ledger(
+        tmp_path, "attempt-started", attempt_id=attempt_id, run_id="s3-legacy-r1",
+        arm="legacy", **FROZEN_STATE,
+    )
+    (run_dir / "samples" / "sample-000.json").write_text('{"edited": true}', encoding="utf-8")
+
+    with pytest.raises(s3.SeriesError, match="modified after archiving"):
+        s3.finalize_round(tmp_path, "s3-legacy-r1", expected_ids=SPLIT_IDS)
+
+
+def test_finalize_refuses_an_archive_that_is_not_the_open_attempt(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1")
+    s3.append_ledger(
+        tmp_path, "attempt-started", attempt_id="some-other-attempt", run_id="s3-legacy-r1",
+        arm="legacy", **FROZEN_STATE,
+    )
+
+    with pytest.raises(s3.SeriesError, match="not the round's open"):
+        s3.finalize_round(tmp_path, "s3-legacy-r1", expected_ids=SPLIT_IDS)
+
+
+def test_the_archived_round_must_agree_with_its_started_event_about_the_frozen_state(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1", ledger=True)
+    s3.verify_ledger_matches_rounds(tmp_path, expected_ids=SPLIT_IDS)
+
+    run_dir = s3.round_paths(tmp_path, "s3-legacy-r1")["run_dir"]
+    state = json.loads((run_dir / "orchestration" / s3.ATTEMPT_FILE).read_text(encoding="utf-8"))
+    state["state"]["commit_sha"] = "d" * 40
+    (run_dir / "orchestration" / s3.ATTEMPT_FILE).write_text(json.dumps(state), encoding="utf-8")
+    rehash(run_dir)
+
+    with pytest.raises(s3.SeriesError, match="attempt-started commit_sha"):
+        s3.verify_ledger_matches_rounds(tmp_path, expected_ids=SPLIT_IDS)
+
+
+def test_the_archived_round_state_must_name_the_same_attempt(tmp_path):
+    complete_round(tmp_path, "s3-legacy-r1", ledger=True)
+    run_dir = s3.round_paths(tmp_path, "s3-legacy-r1")["run_dir"]
+    state = json.loads((run_dir / "orchestration" / "round-state.json").read_text(encoding="utf-8"))
+    state["attempt_id"] = "a-different-attempt"
+    (run_dir / "orchestration" / "round-state.json").write_text(json.dumps(state), encoding="utf-8")
+    rehash(run_dir)
+
+    with pytest.raises(s3.SeriesError, match="round-state.json attempt_id"):
+        s3.verify_ledger_matches_rounds(tmp_path, expected_ids=SPLIT_IDS)
+
+
 def test_the_protocol_card_states_the_frozen_retry_policy():
     assert f"At most **{s3.MAX_ATTEMPTS_PER_ROUND}** attempts per round id" in PROTOCOL
     for reason in s3.INFRASTRUCTURE_ABORT_REASONS:
         assert f"`{reason}`" in PROTOCOL
+    assert f"losing **{s3.CONSECUTIVE_HOST_FAILURES}** consecutive attempts" in PROTOCOL
     assert "migration condition" in PROTOCOL

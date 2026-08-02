@@ -87,6 +87,7 @@ PRICING = ("1.0", "0.2", "2.0")  # input / cached input / output, CNY per millio
 # reaction to what a round measured. A round may only be attempted again after a
 # verifiable infrastructure failure, and only this many times in total.
 MAX_ATTEMPTS_PER_ROUND = 3
+CONSECUTIVE_HOST_FAILURES = 2
 INFRASTRUCTURE_ABORT_REASONS = (
     "vm-restart",  # the whole host went away: no signal, no abort marker
     "vm-oom",
@@ -327,10 +328,14 @@ def load_or_create_series_manifest(path: Path, state: dict[str, Any]) -> dict[st
 # --------------------------------------------------------------------------- #
 ATTEMPT_FILE = "attempt.json"
 ATTEMPT_SCHEMA = "skillguard/s3-attempt/1"
-LEDGER_FILE = "attempts.jsonl"
-LEDGER_SCHEMA = "skillguard/s3-attempt-ledger/1"
+LEDGER_DIR = "attempts"
+LEDGER_HEAD = "HEAD.json"
+LEDGER_SCHEMA = "skillguard/s3-attempt-ledger/2"
+LEDGER_HEAD_SCHEMA = "skillguard/s3-attempt-ledger-head/1"
 QUARANTINE_STATE = "quarantine-state.json"
 QUARANTINE_HASHES = "quarantine-hashes.sha256"
+QUARANTINE_EVIDENCE = "infrastructure-evidence.json"
+TERMINAL_EVENTS = frozenset({"attempt-completed", "attempt-quarantined"})
 
 
 def boot_id() -> str:
@@ -341,13 +346,49 @@ def boot_id() -> str:
         return "unknown"
 
 
+def host_id() -> str:
+    """Which machine this is, stable across reboots; a migration changes it."""
+    for candidate in (Path("/etc/machine-id"), Path("/var/lib/dbus/machine-id")):
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            return value
+    return "unknown"
+
+
 def new_attempt_id(run_id: str, *, now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> str:
     """Globally unique id for one execution of a frozen round id."""
     return f"{run_id}-att-{now():%Y%m%dT%H%M%SZ}-{secrets.token_hex(4)}"
 
 
 def ledger_path(artifacts: Path) -> Path:
-    return artifacts / LEDGER_FILE
+    return artifacts / LEDGER_DIR
+
+
+def ledger_head_path(artifacts: Path) -> Path:
+    return ledger_path(artifacts) / LEDGER_HEAD
+
+
+def ledger_event_path(artifacts: Path, seq: int) -> Path:
+    return ledger_path(artifacts) / f"{seq:06d}.json"
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Publish a file in one step, so a host stop can never expose half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def record_digest(record: dict[str, Any]) -> str:
@@ -358,46 +399,103 @@ def record_digest(record: dict[str, Any]) -> str:
 
 
 def read_ledger(artifacts: Path) -> list[dict[str, Any]]:
-    path = ledger_path(artifacts)
-    if not path.is_file():
+    """Every published event, in sequence order. Unpublished temporaries are ignored."""
+    directory = ledger_path(artifacts)
+    if not directory.is_dir():
         return []
     records = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
+    for path in sorted(directory.glob("[0-9]*.json")):
         try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError as error:
-            raise SeriesError(f"{path}: line {number} is not valid JSON: {error}") from None
+            records.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as error:
+            raise SeriesError(f"{path} is not a readable ledger event: {error}") from None
     return records
+
+
+def read_ledger_head(artifacts: Path) -> dict[str, Any] | None:
+    path = ledger_head_path(artifacts)
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SeriesError(f"{path} is not a readable ledger head: {error}") from None
 
 
 def verify_ledger(artifacts: Path) -> list[dict[str, Any]]:
     """Fail closed on a ledger that was edited, reordered or truncated.
 
-    Each record carries the digest of the previous one, so a silent rewrite of
-    any past attempt breaks the chain from that point on.
+    Every event is an immutable file published by atomic rename, so a host stop
+    can leave an unpublished temporary but never a torn event. Each event chains
+    to the digest of the previous one, and the separately anchored head names the
+    latest sequence number: a rewritten event breaks the chain, a removed event
+    breaks contiguity, and a removed *last* event is caught by the head, which
+    the chain alone could not detect. The head is allowed to lag by exactly one
+    event, the window between publishing an event and re-anchoring the head.
     """
     records = read_ledger(artifacts)
     previous = ""
     for index, record in enumerate(records):
-        where = f"{ledger_path(artifacts)} record {index}"
+        where = f"{ledger_event_path(artifacts, index)}"
         if record.get("schema") != LEDGER_SCHEMA:
             raise SeriesError(f"{where}: unexpected schema {record.get('schema')!r}")
         if record.get("seq") != index:
             raise SeriesError(f"{where}: seq is {record.get('seq')!r}, expected {index}")
         if record.get("prev_record_sha256") != previous:
-            raise SeriesError(f"{where}: prev_record_sha256 does not chain to record {index - 1}")
+            raise SeriesError(f"{where}: prev_record_sha256 does not chain to event {index - 1}")
         digest = record_digest(record)
         if record.get("record_sha256") != digest:
             raise SeriesError(f"{where}: record_sha256 does not match its content")
         previous = digest
+
+    head = read_ledger_head(artifacts)
+    if head is None:
+        if records:
+            raise SeriesError(f"{ledger_head_path(artifacts)} is missing but events exist")
+        return records
+    seq = head.get("seq")
+    if not isinstance(seq, int) or seq >= len(records):
+        raise SeriesError(
+            f"{ledger_head_path(artifacts)} anchors event {seq} but the last published "
+            f"event is {len(records) - 1}: the ledger tail was truncated"
+        )
+    if head.get("record_sha256") != records[seq]["record_sha256"]:
+        raise SeriesError(f"{ledger_head_path(artifacts)} does not match event {seq}")
+    if seq < len(records) - 2:
+        raise SeriesError(
+            f"{ledger_head_path(artifacts)} anchors event {seq} but {len(records) - 1} "
+            "events are published; the head may lag by at most one"
+        )
+    return records
+
+
+def anchor_ledger_head(artifacts: Path, record: dict[str, Any]) -> None:
+    write_atomic(
+        ledger_head_path(artifacts),
+        json.dumps(
+            {
+                "schema": LEDGER_HEAD_SCHEMA,
+                "seq": record["seq"],
+                "record_sha256": record["record_sha256"],
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+    )
+
+
+def repair_ledger_head(artifacts: Path) -> list[dict[str, Any]]:
+    """Re-anchor a head that lags one event, the only crash window there is."""
+    records = verify_ledger(artifacts)
+    head = read_ledger_head(artifacts)
+    if records and (head is None or head["seq"] != records[-1]["seq"]):
+        anchor_ledger_head(artifacts, records[-1])
     return records
 
 
 def append_ledger(artifacts: Path, event: str, **fields: Any) -> dict[str, Any]:
-    """Append one chained record. The ledger is only ever opened for append."""
-    records = verify_ledger(artifacts)
+    """Publish one chained, immutable event and re-anchor the head."""
+    records = repair_ledger_head(artifacts)
     record: dict[str, Any] = {
         "schema": LEDGER_SCHEMA,
         "seq": len(records),
@@ -405,13 +503,15 @@ def append_ledger(artifacts: Path, event: str, **fields: Any) -> dict[str, Any]:
         "event": event,
         "utc": datetime.now(UTC).isoformat(),
         "boot_id": boot_id(),
+        "host_id": host_id(),
         **fields,
     }
     record["record_sha256"] = record_digest(record)
-    path = ledger_path(artifacts)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+    path = ledger_event_path(artifacts, record["seq"])
+    if path.exists():
+        raise SeriesError(f"{path} already exists; ledger events are immutable")
+    write_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+    anchor_ledger_head(artifacts, record)
     return record
 
 
@@ -421,13 +521,15 @@ def attempts_for_round(records: Sequence[dict[str, Any]], run_id: str) -> list[d
 
 def open_attempt(records: Sequence[dict[str, Any]], run_id: str) -> dict[str, Any] | None:
     """The last attempt of this round that never reached a terminal event."""
-    terminal = {
-        r.get("attempt_id")
-        for r in records
-        if r.get("event") in {"attempt-completed", "attempt-quarantined"}
-    }
+    terminal = {r.get("attempt_id") for r in records if r.get("event") in TERMINAL_EVENTS}
     started = [r for r in attempts_for_round(records, run_id) if r.get("attempt_id") not in terminal]
     return started[-1] if started else None
+
+
+def events_for_attempt(
+    records: Sequence[dict[str, Any]], attempt_id: str, event: str
+) -> list[dict[str, Any]]:
+    return [r for r in records if r.get("attempt_id") == attempt_id and r.get("event") == event]
 
 
 def assert_retry_allowed(artifacts: Path, run_id: str) -> list[dict[str, Any]]:
@@ -437,13 +539,24 @@ def assert_retry_allowed(artifacts: Path, run_id: str) -> list[dict[str, Any]]:
     if len(previous) >= MAX_ATTEMPTS_PER_ROUND:
         raise SeriesError(
             f"{run_id} already has {len(previous)} attempts "
-            f"(limit {MAX_ATTEMPTS_PER_ROUND}); the frozen retry policy stops here"
+            f"(limit {MAX_ATTEMPTS_PER_ROUND}); the frozen retry policy stops here, "
+            "migrate the series to another host"
         )
     still_open = open_attempt(records, run_id)
     if still_open is not None:
         raise SeriesError(
             f"{run_id} has an unresolved attempt {still_open['attempt_id']}; "
             f"run `recover --round {run_id} --reason <infrastructure-reason>` first"
+        )
+    quarantined = [
+        r for r in records if r.get("run_id") == run_id and r.get("event") == "attempt-quarantined"
+    ]
+    hosts = [r.get("host_id") for r in quarantined[-CONSECUTIVE_HOST_FAILURES:]]
+    if len(hosts) >= CONSECUTIVE_HOST_FAILURES and len(set(hosts)) == 1 and hosts[0] == host_id():
+        raise SeriesError(
+            f"{run_id} lost {CONSECUTIVE_HOST_FAILURES} consecutive attempts on host "
+            f"{hosts[0]}; the frozen migration condition requires another host before "
+            "this round runs again"
         )
     return records
 
@@ -460,10 +573,11 @@ def write_attempt_record(
         "formal": formal,
         "started_at": datetime.now(UTC).isoformat(),
         "boot_id": boot_id(),
+        "host_id": host_id(),
         "pid": os.getpid(),
         "state": state,
     }
-    path.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+    write_atomic(path, json.dumps(record, indent=2, sort_keys=True))
     return record
 
 
@@ -505,11 +619,65 @@ def quarantine_sources(artifacts: Path, run_id: str) -> list[tuple[str, Path, Pa
     ]
 
 
+def load_infrastructure_evidence(path: Path | None) -> dict[str, Any]:
+    """An independently recorded diagnostic, hashed into the ledger as filed."""
+    if path is None:
+        raise SeriesError(
+            "this reason requires --evidence pointing at a JSON diagnostic "
+            "recorded independently of this command"
+        )
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SeriesError(f"{path} is not readable JSON evidence: {error}") from None
+    return {
+        "path": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "payload": payload,
+    }
+
+
+def assert_reason_is_supported(
+    records: Sequence[dict[str, Any]],
+    attempt: dict[str, Any],
+    reason: str,
+    evidence: Path | None,
+) -> dict[str, Any] | None:
+    """The reason is a claim about the host and has to be checked, not believed.
+
+    A round is only ever retried for an infrastructure failure, so a stated
+    reason that the machine itself cannot corroborate is refused, and an attempt
+    already recorded as failing for any other cause can never be relabelled.
+    """
+    if reason not in INFRASTRUCTURE_ABORT_REASONS:
+        raise SeriesError(
+            f"reason {reason!r} is not one of the frozen infrastructure reasons "
+            f"{INFRASTRUCTURE_ABORT_REASONS}: rounds are never retried for any other cause"
+        )
+    aborts = events_for_attempt(records, attempt["attempt_id"], "attempt-aborted")
+    disqualifying = [r for r in aborts if r.get("reason") not in INFRASTRUCTURE_ABORT_REASONS]
+    if disqualifying:
+        raise SeriesError(
+            f"attempt {attempt['attempt_id']} is recorded as aborted for "
+            f"{disqualifying[-1].get('reason')!r}, which is not an infrastructure failure; "
+            "it cannot be relabelled and the series stops for review"
+        )
+    if reason == "vm-restart":
+        if attempt.get("boot_id") == boot_id():
+            raise SeriesError(
+                f"attempt {attempt['attempt_id']} started on the current boot "
+                f"{boot_id()}, so the host did not restart; --reason vm-restart is refused"
+            )
+        return None
+    return load_infrastructure_evidence(evidence)
+
+
 def recover_round(
     artifacts: Path,
     run_id: str,
     *,
     reason: str,
+    evidence: Path | None = None,
     expected_ids: Collection[str] | None = None,
     alive: Callable[[int], bool] = process_is_alive,
 ) -> dict[str, Any]:
@@ -521,15 +689,13 @@ def recover_round(
     host restart in the middle of quarantining leaves a resumable state rather
     than half a round in two places.
     """
-    if reason not in INFRASTRUCTURE_ABORT_REASONS:
-        raise SeriesError(
-            f"reason {reason!r} is not one of the frozen infrastructure reasons "
-            f"{INFRASTRUCTURE_ABORT_REASONS}: rounds are never retried for any other cause"
-        )
     arm = arm_for_run_id(run_id)
     records = verify_ledger(artifacts)
     if round_is_complete(artifacts, run_id, expected_ids=expected_ids):
-        raise SeriesError(f"{run_id} is archived and valid; there is nothing to recover")
+        raise SeriesError(
+            f"{run_id} is archived and valid; there is nothing to recover. "
+            f"If its completion was never recorded, run `finalize --round {run_id}`"
+        )
 
     attempt = open_attempt(records, run_id)
     if attempt is None:
@@ -540,6 +706,7 @@ def recover_round(
             f"attempt {attempt_id} is still running as pid {attempt.get('pid')}; "
             "refusing to quarantine a live round"
         )
+    filed_evidence = assert_reason_is_supported(records, attempt, reason, evidence)
 
     destination = quarantine_dir(artifacts, run_id, attempt_id)
     destination.mkdir(parents=True, exist_ok=True)
@@ -556,11 +723,12 @@ def recover_round(
             name: str(path) for name, path, _ in quarantine_sources(artifacts, run_id)
         },
         "moved": [],
+        "evidence": filed_evidence,
     }
     if state_path.is_file():
         state = {**state, **json.loads(state_path.read_text(encoding="utf-8"))}
         state["status"] = "in-progress"
-    state_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    write_atomic(state_path, json.dumps(state, indent=2, sort_keys=True))
 
     for name, source, relative in quarantine_sources(artifacts, run_id):
         target = destination / relative
@@ -574,7 +742,7 @@ def recover_round(
             os.rename(source, target)
         if name not in state["moved"]:
             state["moved"].append(name)
-        state_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+        write_atomic(state_path, json.dumps(state, indent=2, sort_keys=True))
 
     leftovers = conflicting_paths(artifacts, [run_id])
     if leftovers:
@@ -582,16 +750,21 @@ def recover_round(
             f"{run_id} still has artifacts in the root after quarantine: {leftovers}"
         )
 
+    if filed_evidence is not None:
+        write_atomic(
+            destination / QUARANTINE_EVIDENCE,
+            json.dumps(filed_evidence, indent=2, sort_keys=True),
+        )
     lines = [
         line
         for line in hash_tree(destination)
         if not line.endswith(f"  {QUARANTINE_HASHES}") and not line.endswith(f"  {QUARANTINE_STATE}")
     ]
-    (destination / QUARANTINE_HASHES).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    write_atomic(destination / QUARANTINE_HASHES, "".join(f"{line}\n" for line in lines))
     state["status"] = "complete"
     state["completed_at"] = datetime.now(UTC).isoformat()
     state["file_count"] = len(lines)
-    state_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    write_atomic(state_path, json.dumps(state, indent=2, sort_keys=True))
 
     already = any(
         r.get("event") == "attempt-quarantined" and r.get("attempt_id") == attempt_id
@@ -605,6 +778,9 @@ def recover_round(
             run_id=run_id,
             arm=arm,
             reason=reason,
+            evidence_sha256=(filed_evidence or {}).get("sha256"),
+            attempt_boot_id=attempt.get("boot_id"),
+            attempt_host_id=attempt.get("host_id"),
             quarantine_path=str(destination),
             file_count=len(lines),
             quarantine_hashes_sha256=hashlib.sha256(
@@ -861,6 +1037,125 @@ def assert_round_is_next(
         )
 
 
+ATTEMPT_BINDING_FIELDS = (
+    "commit_sha",
+    "runner_image_digest",
+    "content_tree_sha256",
+    "protocol_sha256",
+)
+
+
+def attempt_binding_problems(
+    artifacts: Path,
+    run_id: str,
+    records: Sequence[dict[str, Any]],
+    completed_attempt_id: str | None,
+) -> list[str]:
+    """Check the whole relation start -> archived attempt/state -> completion.
+
+    One archived round, one started event, one completion event, one attempt id,
+    and the same arm, formal flag and frozen state in all of them: anything less
+    would let two executions or two configurations hide behind one round id.
+    """
+    archived = round_paths(artifacts, run_id)["run_dir"] / "orchestration"
+    problems: list[str] = []
+    try:
+        attempt = read_attempt_record(archived / ATTEMPT_FILE)
+        round_state = json.loads((archived / "round-state.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, SeriesError) as error:
+        return [f"{run_id}: cannot read archived attempt provenance: {error}"]
+
+    arm = arm_for_run_id(run_id)
+    attempt_id = attempt["attempt_id"]
+    if attempt["run_id"] != run_id:
+        problems.append(f"{ATTEMPT_FILE} belongs to {attempt['run_id']}, not {run_id}")
+    if attempt.get("arm") != arm:
+        problems.append(f"{ATTEMPT_FILE} records arm {attempt.get('arm')!r}, expected {arm!r}")
+    if attempt.get("formal") is not True:
+        problems.append(f"{ATTEMPT_FILE} is not marked formal")
+    for field, value in (
+        ("run_id", run_id),
+        ("attempt_id", attempt_id),
+        ("arm", arm),
+        ("formal", True),
+    ):
+        if round_state.get(field) != value:
+            problems.append(
+                f"round-state.json {field} is {round_state.get(field)!r}, expected {value!r}"
+            )
+    if round_state.get("state") != attempt.get("state"):
+        problems.append("round-state.json and attempt.json disagree about the frozen state")
+
+    started = events_for_attempt(records, attempt_id, "attempt-started")
+    if len(started) != 1:
+        problems.append(f"{attempt_id} has {len(started)} attempt-started events, expected 1")
+    else:
+        state = attempt.get("state", {})
+        for field in ("run_id", "arm", *ATTEMPT_BINDING_FIELDS):
+            expected = run_id if field == "run_id" else (arm if field == "arm" else state.get(field))
+            if started[0].get(field) != expected:
+                problems.append(
+                    f"attempt-started {field} is {started[0].get(field)!r}, expected {expected!r}"
+                )
+    if completed_attempt_id is not None and completed_attempt_id != attempt_id:
+        problems.append(
+            f"{run_id} archives attempt {attempt_id} but the ledger "
+            f"marks {completed_attempt_id} as canonical"
+        )
+    return problems
+
+
+def finalize_round(
+    artifacts: Path, run_id: str, *, expected_ids: Collection[str] | None = None
+) -> dict[str, Any]:
+    """Record the completion of a round archived just before the host stopped.
+
+    Archiving, validating and recording completion cannot be one atomic step, so
+    a host stop in between leaves a valid archive that the ledger does not yet
+    call canonical. This closes exactly that gap: it re-validates the archive and
+    all its hashes, requires the archived attempt to be the round's one open
+    attempt, and then appends the single missing completion event. Running it
+    again appends nothing.
+    """
+    arm = arm_for_run_id(run_id)
+    records = verify_ledger(artifacts)
+    validate_archived_round(artifacts, run_id, arm, expected_ids=expected_ids)
+    paths = round_paths(artifacts, run_id)
+    archived = paths["run_dir"] / "orchestration"
+    attempt_id = read_attempt_record(archived / ATTEMPT_FILE)["attempt_id"]
+
+    completed = [
+        r for r in records if r.get("run_id") == run_id and r.get("event") == "attempt-completed"
+    ]
+    if completed:
+        if len(completed) > 1 or completed[0].get("attempt_id") != attempt_id:
+            raise SeriesError(
+                f"{run_id} already has {len(completed)} completed attempts "
+                f"and the archive holds {attempt_id}; this needs review, not finalization"
+            )
+        return completed[0]
+
+    still_open = open_attempt(records, run_id)
+    if still_open is None or still_open["attempt_id"] != attempt_id:
+        raise SeriesError(
+            f"{run_id} archives attempt {attempt_id}, which is not the round's open "
+            "attempt; refusing to declare it canonical"
+        )
+    problems = attempt_binding_problems(artifacts, run_id, records, None)
+    if problems:
+        raise SeriesError(f"{run_id} cannot be finalized:\n  " + "\n  ".join(problems))
+    return append_ledger(
+        artifacts,
+        "attempt-completed",
+        attempt_id=attempt_id,
+        run_id=run_id,
+        arm=arm,
+        hashes_sha256=hashlib.sha256((paths["run_dir"] / "hashes.sha256").read_bytes()).hexdigest(),
+        recorded_by="finalize",
+        status="canonical: passed the archived-round validator",
+    )
+
+
 def verify_ledger_matches_rounds(
     artifacts: Path, *, expected_ids: Collection[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -879,7 +1174,11 @@ def verify_ledger_matches_rounds(
             if r.get("run_id") == run_id and r.get("event") == "attempt-completed"
         ]
         if archived and not completed:
-            problems.append(f"{run_id} is archived but the ledger records no completed attempt")
+            problems.append(
+                f"{run_id} is archived but the ledger records no completed attempt; "
+                f"if the host stopped between archiving and recording, run "
+                f"`finalize --round {run_id}`"
+            )
         if len(completed) > 1:
             problems.append(
                 f"{run_id} has {len(completed)} completed attempts; "
@@ -889,15 +1188,12 @@ def verify_ledger_matches_rounds(
             problems.append(
                 f"{run_id} has a completed attempt in the ledger but is not archived and valid"
             )
-        if archived and completed:
-            attempt = read_attempt_record(
-                round_paths(artifacts, run_id)["run_dir"] / "orchestration" / ATTEMPT_FILE
-            )
-            if attempt["attempt_id"] != completed[0].get("attempt_id"):
-                problems.append(
-                    f"{run_id} archives attempt {attempt['attempt_id']} but the ledger "
-                    f"marks {completed[0].get('attempt_id')} as canonical"
+        if archived and len(completed) == 1:
+            problems.extend(
+                attempt_binding_problems(
+                    artifacts, run_id, records, completed[0].get("attempt_id")
                 )
+            )
     if problems:
         raise SeriesError("attempt ledger disagrees with the artifacts:\n  " + "\n  ".join(problems))
     return records
@@ -1146,11 +1442,11 @@ def run_round(
     if formal:
         assert_round_is_next(artifacts, run_id, expected_ids=expected_ids)
         assert_retry_allowed(artifacts, run_id)
+    # The ledger entry comes first, so that the round's very first byte is the
+    # one that makes the attempt recoverable. A host stop anywhere after this
+    # point leaves an open attempt that `recover` can resolve; the reverse order
+    # could leave artifacts that no ledger entry accounts for.
     attempt_id = new_attempt_id(run_id)
-    paths["staging"].mkdir(parents=True)
-    attempt = write_attempt_record(
-        paths["attempt"], attempt_id, run_id, arm, state, formal=formal
-    )
     if formal:
         append_ledger(
             artifacts,
@@ -1158,14 +1454,17 @@ def run_round(
             attempt_id=attempt_id,
             run_id=run_id,
             arm=arm,
-            pid=attempt["pid"],
+            pid=os.getpid(),
             commit_sha=state["commit_sha"],
             runner_image_digest=state["runner_image_digest"],
             content_tree_sha256=state["content_tree_sha256"],
             protocol_sha256=state["protocol_sha256"],
             working_tree_dirty=state["working_tree_dirty"],
         )
-    paths["state"].write_text(
+    paths["staging"].mkdir(parents=True)
+    write_attempt_record(paths["attempt"], attempt_id, run_id, arm, state, formal=formal)
+    write_atomic(
+        paths["state"],
         json.dumps(
             {
                 "run_id": run_id,
@@ -1177,7 +1476,6 @@ def run_round(
             indent=2,
             sort_keys=True,
         ),
-        encoding="utf-8",
     )
     if arm == "legacy":
         (paths["staging"] / "agent-provenance-not-applicable.json").write_text(
@@ -1253,17 +1551,24 @@ def run_round(
 # --------------------------------------------------------------------------- #
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("plan", "run", "smoke", "recover", "ledger"))
+    parser.add_argument(
+        "command", choices=("plan", "run", "smoke", "recover", "finalize", "ledger")
+    )
     parser.add_argument("--round", dest="round_id")
     parser.add_argument("--arm", choices=("legacy", "agent"))
     parser.add_argument("--reason", choices=INFRASTRUCTURE_ABORT_REASONS)
+    parser.add_argument(
+        "--evidence",
+        type=Path,
+        help="JSON diagnostic supporting an infrastructure reason other than vm-restart",
+    )
     parser.add_argument("--samples", type=int, default=2)
     parser.add_argument("--dataset", type=Path, default=Path.home() / "datasets/malskillbench")
     parser.add_argument("--artifacts", type=Path, default=Path.home() / "s2-artifacts")
     args = parser.parse_args(argv)
 
     if args.command == "ledger":
-        for record in verify_ledger(args.artifacts):
+        for record in repair_ledger_head(args.artifacts):
             print(json.dumps(record, sort_keys=True))
         print(f"\nledger verified: {ledger_path(args.artifacts)}")
         return 0
@@ -1275,9 +1580,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.artifacts,
             args.round_id,
             reason=args.reason,
+            evidence=args.evidence,
             expected_ids=split_sample_ids(args.dataset),
         )
         print(json.dumps(state, indent=2, sort_keys=True))
+        return 0
+
+    if args.command == "finalize":
+        if not args.round_id:
+            raise SeriesError("finalize requires --round")
+        record = finalize_round(
+            args.artifacts, args.round_id, expected_ids=split_sample_ids(args.dataset)
+        )
+        print(json.dumps(record, indent=2, sort_keys=True))
         return 0
 
     api_key = os.environ.get("DASHSCOPE_API_KEY", "")

@@ -162,29 +162,49 @@ of a round is an **attempt**, identified by `<run-id>-att-<utc>-<random>`, and
 the two are kept apart so that a round interrupted by the host can be run again
 without a reused id hiding which bytes came from where.
 
-Before the first byte of a round is written, the orchestrator generates the
-attempt id and writes `attempt.json` — round id, attempt id, arm, start time,
-host boot id, pid and the full frozen state — into the round's staging
-directory, then appends an `attempt-started` record to the ledger. Because the
-attempt record is archived with the round, every canonical result names its
-attempt, and `round-state.json` carries the same id.
+The `attempt-started` ledger event is written **before** anything else, so the
+very first byte of a round is the one that makes it recoverable; a host stop at
+any later boundary leaves an attempt the recovery command can resolve, where the
+reverse order could leave artifacts no record accounts for. The round then
+writes `attempt.json` — round id, attempt id, arm, start time, host boot id,
+host id, pid and the full frozen state — into its staging directory, and
+`round-state.json` carries the same attempt id. Because `attempt.json` is
+archived with the round, every canonical result names its execution.
 
-`attempts.jsonl` at the root of the artifacts tree is the append-only ledger.
-Each record carries the digest of the previous one, so an edited, reordered or
-truncated ledger fails verification instead of being believed; it is only ever
-opened for append. It records `attempt-started`, `attempt-aborted`,
-`attempt-quarantined` and `attempt-completed` events with the commit, image
-digest, dataset and protocol hashes, the boot id, and — for a completed attempt
-— the digest of the round's `hashes.sha256`. An attempt becomes canonical only
-after `validate_archived_round()` passes, and before any round runs, the ledger
-and the artifacts are cross-checked: exactly one completed attempt per archived
-round, and the archived `attempt.json` must name it.
+The ledger is the `attempts/` directory at the root of the artifacts tree. Each
+event is an immutable file `NNNNNN.json` published by writing a temporary file,
+`fsync`-ing it and renaming it into place, so a host stop can leave an
+unpublished temporary but never a torn record. Each event carries the digest of
+the previous one and `attempts/HEAD.json` separately anchors the latest sequence
+number: a rewritten event breaks the chain, a removed middle event breaks
+contiguity, and a removed *last* event — which a hash chain alone cannot see —
+is caught by the head. The head may lag the events by exactly one, the window
+between publishing an event and re-anchoring, and that lag is the only state the
+ledger ever repairs.
+
+Events are `attempt-started`, `attempt-aborted`, `attempt-quarantined` and
+`attempt-completed`, each with the boot id, host id, commit, image digest,
+dataset and protocol hashes, and — for a completed attempt — the digest of the
+round's `hashes.sha256`. An attempt becomes canonical only after
+`validate_archived_round()` passes, and before any round runs the ledger and the
+artifacts are cross-checked over the whole relation: exactly one
+`attempt-started`, one archived `attempt.json` and `round-state.json` naming the
+same attempt id, arm, formal flag and frozen state, and exactly one
+`attempt-completed` naming that same attempt.
+
+Archiving, validating and recording completion cannot be one atomic step, so a
+host stop in between leaves a valid archive that the ledger does not yet call
+canonical. `finalize --round <id>` closes exactly that gap: it re-validates the
+archive and every hash, requires the archived attempt to be the round's one open
+attempt, and appends the single missing completion event. Running it again
+appends nothing.
 
 An attempt that dies is never resumed, overwritten, deleted or spliced. It is
 quarantined by a single command:
 
 ```bash
 uv run python scripts/s3_orchestrate.py recover --round s3-legacy-r1 --reason vm-restart
+uv run python scripts/s3_orchestrate.py finalize --round s3-legacy-r1
 uv run python scripts/s3_orchestrate.py ledger          # verify and print the ledger
 ```
 
@@ -209,13 +229,22 @@ be a reaction to what a round measured:
   Any other cause — a model, judge, audit, timeout or detection outcome — leaves
   the attempt unresolved and stops the series for review. Intermediate recall,
   FPR, cost or failure counts are never inputs to a retry decision.
+- The stated reason is a claim about the host and is checked rather than
+  believed. `vm-restart` is refused unless the boot id actually changed since the
+  attempt started; every other reason requires `--evidence`, a JSON diagnostic
+  recorded independently of the command, which is hashed into the ledger and
+  filed in quarantine. An attempt already recorded as aborted for a
+  non-infrastructure cause can never be relabelled.
 - At most **3** attempts per round id. The fourth is refused.
-- Reaching that limit, or two consecutive attempts killed by the same host, is
-  the migration condition: the series moves to a host that survives long
-  unattended runs, and restarts from the first round that has no canonical
-  attempt. Rounds already archived and validated are carried over unchanged;
-  their `hashes.sha256` is re-verified on the new host before the series
-  continues.
+- Reaching that limit, or losing **2** consecutive attempts of a round on the
+  same host id, is the migration condition, and both are enforced in code, not
+  only here: the series moves to a host that survives long unattended runs and
+  restarts from the first round that has no canonical attempt. Rounds already
+  archived and validated are carried over unchanged; their `hashes.sha256` is
+  re-verified on the new host before the series continues.
+- The Devin VM has already met that condition twice, so it is only usable as a
+  deliberately supervised execution mode: one round at a time, in a window where
+  the session stays active, never unattended or overnight.
 
 ## Known measurement caveats (do not fix mid-series)
 
