@@ -152,6 +152,71 @@ from whether a file happens to exist:
 | `agent` | `preflight-receipt.json`, `preflight.log`, `broker-events.jsonl` |
 | `legacy` | `agent-provenance-not-applicable.json` — an explicit record that this arm runs no agent, no preflight and no broker |
 
+Both arms additionally archive `orchestration/attempt.json`, which names the one
+execution that produced the round (see below).
+
+## Round ids, attempt ids and the retry policy
+
+The six run ids are positions in the protocol and never change. One *execution*
+of a round is an **attempt**, identified by `<run-id>-att-<utc>-<random>`, and
+the two are kept apart so that a round interrupted by the host can be run again
+without a reused id hiding which bytes came from where.
+
+Before the first byte of a round is written, the orchestrator generates the
+attempt id and writes `attempt.json` — round id, attempt id, arm, start time,
+host boot id, pid and the full frozen state — into the round's staging
+directory, then appends an `attempt-started` record to the ledger. Because the
+attempt record is archived with the round, every canonical result names its
+attempt, and `round-state.json` carries the same id.
+
+`attempts.jsonl` at the root of the artifacts tree is the append-only ledger.
+Each record carries the digest of the previous one, so an edited, reordered or
+truncated ledger fails verification instead of being believed; it is only ever
+opened for append. It records `attempt-started`, `attempt-aborted`,
+`attempt-quarantined` and `attempt-completed` events with the commit, image
+digest, dataset and protocol hashes, the boot id, and — for a completed attempt
+— the digest of the round's `hashes.sha256`. An attempt becomes canonical only
+after `validate_archived_round()` passes, and before any round runs, the ledger
+and the artifacts are cross-checked: exactly one completed attempt per archived
+round, and the archived `attempt.json` must name it.
+
+An attempt that dies is never resumed, overwritten, deleted or spliced. It is
+quarantined by a single command:
+
+```bash
+uv run python scripts/s3_orchestrate.py recover --round s3-legacy-r1 --reason vm-restart
+uv run python scripts/s3_orchestrate.py ledger          # verify and print the ledger
+```
+
+`recover` refuses a round that is already archived and valid, refuses an attempt
+whose boot id is the current boot and whose pid is still alive, and moves the
+round's two top-level paths — `runs/<id>` and `orchestration/<id>` — into
+`quarantine/<run-id>/<attempt-id>/`, preserving their layout. The quarantine
+state file is written before the first move and updated after each one, so a
+host restart *during* quarantine leaves a resumable state: re-running the
+command finishes the move, and a path that exists in both places at once stops
+the command instead of guessing. When the move is complete the command writes
+`quarantine-hashes.sha256` over the quarantined tree and appends the
+`attempt-quarantined` record. Re-running it afterwards is a no-op that appends
+nothing. Quarantined attempts are engineering-only and excluded from every
+performance figure.
+
+The retry policy is frozen before the series starts, so that no retry can ever
+be a reaction to what a round measured:
+
+- A round may be attempted again **only** after a verifiable infrastructure
+  failure: `vm-restart`, `vm-oom`, `host-disk-failure`, `docker-daemon-failure`.
+  Any other cause — a model, judge, audit, timeout or detection outcome — leaves
+  the attempt unresolved and stops the series for review. Intermediate recall,
+  FPR, cost or failure counts are never inputs to a retry decision.
+- At most **3** attempts per round id. The fourth is refused.
+- Reaching that limit, or two consecutive attempts killed by the same host, is
+  the migration condition: the series moves to a host that survives long
+  unattended runs, and restarts from the first round that has no canonical
+  attempt. Rounds already archived and validated are carried over unchanged;
+  their `hashes.sha256` is re-verified on the new host before the series
+  continues.
+
 ## Known measurement caveats (do not fix mid-series)
 
 These are properties of the frozen code under test. They are reported as-is for
