@@ -332,6 +332,9 @@ LEDGER_DIR = "attempts"
 LEDGER_HEAD = "HEAD.json"
 LEDGER_SCHEMA = "skillguard/s3-attempt-ledger/2"
 LEDGER_HEAD_SCHEMA = "skillguard/s3-attempt-ledger-head/1"
+GENESIS_SEQ = -1
+EVIDENCE_SCHEMA = "skillguard/s3-infrastructure-evidence/1"
+EVIDENCE_FIELDS = ("schema", "reason", "observed_at", "host_id", "source", "observations")
 QUARANTINE_STATE = "quarantine-state.json"
 QUARANTINE_HASHES = "quarantine-hashes.sha256"
 QUARANTINE_EVIDENCE = "infrastructure-evidence.json"
@@ -453,13 +456,20 @@ def verify_ledger(artifacts: Path) -> list[dict[str, Any]]:
         if records:
             raise SeriesError(f"{ledger_head_path(artifacts)} is missing but events exist")
         return records
+    if head.get("schema") != LEDGER_HEAD_SCHEMA:
+        raise SeriesError(
+            f"{ledger_head_path(artifacts)}: unexpected schema {head.get('schema')!r}"
+        )
     seq = head.get("seq")
-    if not isinstance(seq, int) or seq >= len(records):
+    if not isinstance(seq, int) or seq < GENESIS_SEQ or seq >= len(records):
         raise SeriesError(
             f"{ledger_head_path(artifacts)} anchors event {seq} but the last published "
             f"event is {len(records) - 1}: the ledger tail was truncated"
         )
-    if head.get("record_sha256") != records[seq]["record_sha256"]:
+    if seq == GENESIS_SEQ:
+        if head.get("record_sha256") != "":
+            raise SeriesError(f"{ledger_head_path(artifacts)} is a genesis head with a digest")
+    elif head.get("record_sha256") != records[seq]["record_sha256"]:
         raise SeriesError(f"{ledger_head_path(artifacts)} does not match event {seq}")
     if seq < len(records) - 2:
         raise SeriesError(
@@ -469,19 +479,27 @@ def verify_ledger(artifacts: Path) -> list[dict[str, Any]]:
     return records
 
 
-def anchor_ledger_head(artifacts: Path, record: dict[str, Any]) -> None:
+def anchor_ledger_head(artifacts: Path, seq: int, digest: str) -> None:
     write_atomic(
         ledger_head_path(artifacts),
         json.dumps(
-            {
-                "schema": LEDGER_HEAD_SCHEMA,
-                "seq": record["seq"],
-                "record_sha256": record["record_sha256"],
-            },
+            {"schema": LEDGER_HEAD_SCHEMA, "seq": seq, "record_sha256": digest},
             indent=2,
             sort_keys=True,
         ),
     )
+
+
+def ensure_genesis_head(artifacts: Path) -> None:
+    """Anchor an empty head before event 0, so its own crash window is repairable.
+
+    Without it, a host stop between publishing the first event and writing the
+    first head would leave one valid event and no head at all, which is
+    indistinguishable from a deleted head and would block the root for good.
+    With a genesis head in place, event 0 is just the ordinary one-event lag.
+    """
+    if read_ledger_head(artifacts) is None and not read_ledger(artifacts):
+        anchor_ledger_head(artifacts, GENESIS_SEQ, "")
 
 
 def repair_ledger_head(artifacts: Path) -> list[dict[str, Any]]:
@@ -489,12 +507,13 @@ def repair_ledger_head(artifacts: Path) -> list[dict[str, Any]]:
     records = verify_ledger(artifacts)
     head = read_ledger_head(artifacts)
     if records and (head is None or head["seq"] != records[-1]["seq"]):
-        anchor_ledger_head(artifacts, records[-1])
+        anchor_ledger_head(artifacts, records[-1]["seq"], records[-1]["record_sha256"])
     return records
 
 
 def append_ledger(artifacts: Path, event: str, **fields: Any) -> dict[str, Any]:
     """Publish one chained, immutable event and re-anchor the head."""
+    ensure_genesis_head(artifacts)
     records = repair_ledger_head(artifacts)
     record: dict[str, Any] = {
         "schema": LEDGER_SCHEMA,
@@ -511,7 +530,7 @@ def append_ledger(artifacts: Path, event: str, **fields: Any) -> dict[str, Any]:
     if path.exists():
         raise SeriesError(f"{path} already exists; ledger events are immutable")
     write_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-    anchor_ledger_head(artifacts, record)
+    anchor_ledger_head(artifacts, record["seq"], record["record_sha256"])
     return record
 
 
@@ -551,7 +570,8 @@ def assert_retry_allowed(artifacts: Path, run_id: str) -> list[dict[str, Any]]:
     quarantined = [
         r for r in records if r.get("run_id") == run_id and r.get("event") == "attempt-quarantined"
     ]
-    hosts = [r.get("host_id") for r in quarantined[-CONSECUTIVE_HOST_FAILURES:]]
+    # the machine that lost the attempt, not the one that ran `recover` afterwards
+    hosts = [r.get("attempt_host_id") for r in quarantined[-CONSECUTIVE_HOST_FAILURES:]]
     if len(hosts) >= CONSECUTIVE_HOST_FAILURES and len(set(hosts)) == 1 and hosts[0] == host_id():
         raise SeriesError(
             f"{run_id} lost {CONSECUTIVE_HOST_FAILURES} consecutive attempts on host "
@@ -619,17 +639,40 @@ def quarantine_sources(artifacts: Path, run_id: str) -> list[tuple[str, Path, Pa
     ]
 
 
-def load_infrastructure_evidence(path: Path | None) -> dict[str, Any]:
-    """An independently recorded diagnostic, hashed into the ledger as filed."""
+def load_infrastructure_evidence(path: Path | None, reason: str) -> dict[str, Any]:
+    """An independently recorded diagnostic, hashed into the ledger as filed.
+
+    The command cannot observe a disk or a daemon failing after the fact, so it
+    checks what it can: that a diagnostic was filed, that it names this reason
+    and host, and that it actually contains observations. Anything past that is
+    filed evidence for a human reviewer, not a machine-verified failure.
+    """
     if path is None:
         raise SeriesError(
-            "this reason requires --evidence pointing at a JSON diagnostic "
+            f"reason {reason!r} requires --evidence pointing at a JSON diagnostic "
             "recorded independently of this command"
         )
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise SeriesError(f"{path} is not readable JSON evidence: {error}") from None
+    if not isinstance(payload, dict):
+        raise SeriesError(f"{path} must be a JSON object with {EVIDENCE_FIELDS}")
+    missing = [field for field in EVIDENCE_FIELDS if not payload.get(field)]
+    if missing:
+        raise SeriesError(f"{path} is missing evidence fields {missing}")
+    if payload["schema"] != EVIDENCE_SCHEMA:
+        raise SeriesError(f"{path}: expected schema {EVIDENCE_SCHEMA}, got {payload['schema']!r}")
+    if payload["reason"] != reason:
+        raise SeriesError(
+            f"{path} documents {payload['reason']!r} but recovery was asked for {reason!r}"
+        )
+    if payload["host_id"] != host_id():
+        raise SeriesError(
+            f"{path} was recorded on host {payload['host_id']!r}, not this host {host_id()!r}"
+        )
+    if not isinstance(payload["observations"], list) or not payload["observations"]:
+        raise SeriesError(f"{path} records no observations")
     return {
         "path": str(path),
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -669,7 +712,7 @@ def assert_reason_is_supported(
                 f"{boot_id()}, so the host did not restart; --reason vm-restart is refused"
             )
         return None
-    return load_infrastructure_evidence(evidence)
+    return load_infrastructure_evidence(evidence, reason)
 
 
 def recover_round(
@@ -726,7 +769,18 @@ def recover_round(
         "evidence": filed_evidence,
     }
     if state_path.is_file():
-        state = {**state, **json.loads(state_path.read_text(encoding="utf-8"))}
+        # A quarantine interrupted mid-move resumes as itself: the reason and the
+        # evidence it was filed under are part of that record, not of this call.
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        filed_digest = (filed_evidence or {}).get("sha256")
+        persisted_digest = (persisted.get("evidence") or {}).get("sha256")
+        if persisted.get("reason") != reason or persisted_digest != filed_digest:
+            raise SeriesError(
+                f"{state_path} was filed as {persisted.get('reason')!r} with evidence "
+                f"{persisted_digest}; resuming it as {reason!r} with {filed_digest} "
+                "would make the quarantine state and the ledger disagree"
+            )
+        state = {**state, **persisted}
         state["status"] = "in-progress"
     write_atomic(state_path, json.dumps(state, indent=2, sort_keys=True))
 
@@ -1049,7 +1103,7 @@ def attempt_binding_problems(
     artifacts: Path,
     run_id: str,
     records: Sequence[dict[str, Any]],
-    completed_attempt_id: str | None,
+    completed: dict[str, Any] | None,
 ) -> list[str]:
     """Check the whole relation start -> archived attempt/state -> completion.
 
@@ -1091,16 +1145,31 @@ def attempt_binding_problems(
         problems.append(f"{attempt_id} has {len(started)} attempt-started events, expected 1")
     else:
         state = attempt.get("state", {})
+        if started[0].get("formal") is not True:
+            problems.append("attempt-started does not claim the formal series")
         for field in ("run_id", "arm", *ATTEMPT_BINDING_FIELDS):
             expected = run_id if field == "run_id" else (arm if field == "arm" else state.get(field))
             if started[0].get(field) != expected:
                 problems.append(
                     f"attempt-started {field} is {started[0].get(field)!r}, expected {expected!r}"
                 )
-    if completed_attempt_id is not None and completed_attempt_id != attempt_id:
+    if completed is None:
+        return problems
+
+    for field, value in (("run_id", run_id), ("attempt_id", attempt_id), ("arm", arm)):
+        if completed.get(field) != value:
+            problems.append(
+                f"attempt-completed {field} is {completed.get(field)!r}, expected {value!r}"
+            )
+    manifest = round_paths(artifacts, run_id)["run_dir"] / "hashes.sha256"
+    try:
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    except OSError as error:
+        return [*problems, f"{manifest} is unreadable: {error}"]
+    if completed.get("hashes_sha256") != digest:
         problems.append(
-            f"{run_id} archives attempt {attempt_id} but the ledger "
-            f"marks {completed_attempt_id} as canonical"
+            f"attempt-completed names manifest {completed.get('hashes_sha256')} "
+            f"but {manifest} hashes to {digest}"
         )
     return problems
 
@@ -1141,7 +1210,7 @@ def finalize_round(
             f"{run_id} archives attempt {attempt_id}, which is not the round's open "
             "attempt; refusing to declare it canonical"
         )
-    problems = attempt_binding_problems(artifacts, run_id, records, None)
+    problems = attempt_binding_problems(artifacts, run_id, records, completed=None)
     if problems:
         raise SeriesError(f"{run_id} cannot be finalized:\n  " + "\n  ".join(problems))
     return append_ledger(
@@ -1189,11 +1258,7 @@ def verify_ledger_matches_rounds(
                 f"{run_id} has a completed attempt in the ledger but is not archived and valid"
             )
         if archived and len(completed) == 1:
-            problems.extend(
-                attempt_binding_problems(
-                    artifacts, run_id, records, completed[0].get("attempt_id")
-                )
-            )
+            problems.extend(attempt_binding_problems(artifacts, run_id, records, completed[0]))
     if problems:
         raise SeriesError("attempt ledger disagrees with the artifacts:\n  " + "\n  ".join(problems))
     return records
@@ -1454,6 +1519,7 @@ def run_round(
             attempt_id=attempt_id,
             run_id=run_id,
             arm=arm,
+            formal=True,
             pid=os.getpid(),
             commit_sha=state["commit_sha"],
             runner_image_digest=state["runner_image_digest"],

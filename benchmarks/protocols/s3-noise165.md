@@ -180,7 +180,10 @@ number: a rewritten event breaks the chain, a removed middle event breaks
 contiguity, and a removed *last* event — which a hash chain alone cannot see —
 is caught by the head. The head may lag the events by exactly one, the window
 between publishing an event and re-anchoring, and that lag is the only state the
-ledger ever repairs.
+ledger ever repairs. An empty genesis head (`seq = -1`) is anchored before the
+first event, so event 0 has that same repairable lag rather than a head that is
+missing entirely; a head that is actually absent while events exist stays a
+fail-closed integrity error.
 
 Events are `attempt-started`, `attempt-aborted`, `attempt-quarantined` and
 `attempt-completed`, each with the boot id, host id, commit, image digest,
@@ -190,7 +193,8 @@ round's `hashes.sha256`. An attempt becomes canonical only after
 artifacts are cross-checked over the whole relation: exactly one
 `attempt-started`, one archived `attempt.json` and `round-state.json` naming the
 same attempt id, arm, formal flag and frozen state, and exactly one
-`attempt-completed` naming that same attempt.
+`attempt-completed` naming that same attempt, arm, run id and the digest of the
+round's `hashes.sha256`.
 
 Archiving, validating and recording completion cannot be one atomic step, so a
 host stop in between leaves a valid archive that the ledger does not yet call
@@ -231,13 +235,18 @@ be a reaction to what a round measured:
   FPR, cost or failure counts are never inputs to a retry decision.
 - The stated reason is a claim about the host and is checked rather than
   believed. `vm-restart` is refused unless the boot id actually changed since the
-  attempt started; every other reason requires `--evidence`, a JSON diagnostic
-  recorded independently of the command, which is hashed into the ledger and
-  filed in quarantine. An attempt already recorded as aborted for a
-  non-infrastructure cause can never be relabelled.
+  attempt started. Every other reason requires `--evidence`: a JSON diagnostic
+  recorded independently of the command, carrying schema, the same reason, an
+  observation time, this host id, the diagnostic source and non-empty
+  observations, hashed into the ledger and filed in quarantine. That is *filed*
+  evidence for a reviewer, not a machine-verified failure. An attempt already
+  recorded as aborted for a non-infrastructure cause can never be relabelled, and
+  an interrupted quarantine only resumes under the reason and evidence digest it
+  was filed with.
 - At most **3** attempts per round id. The fourth is refused.
 - Reaching that limit, or losing **2** consecutive attempts of a round on the
-  same host id, is the migration condition, and both are enforced in code, not
+  same host id — the host that lost the attempt, not the one that later ran
+  `recover` — is the migration condition, and both are enforced in code, not
   only here: the series moves to a host that survives long unattended runs and
   restarts from the first round that has no canonical attempt. Rounds already
   archived and validated are carried over unchanged; their `hashes.sha256` is
