@@ -61,12 +61,15 @@ SERIES: tuple[str, ...] = (
     "s3-agent-r3",
 )
 RUNNER_IMAGE = "skillguard-opencode-feasibility:local"
+WATCHER_IMAGE = "python:3.11-slim"
 SPLIT_FILE = Path("benchmarks/splits/noise.json")
 PROTOCOL_FILE = Path("benchmarks/protocols/s3-noise165.md")
 BROKER_SCRIPT = Path("scripts/s2_model_broker.py")
 DOCKERFILE = Path("docker/s2-runner/Dockerfile")
 AGENT_RUNTIME_VERSION = "opencode-1.18.10"
-MODEL = "deepseek-v4-flash"
+# Frozen to the explicit snapshot published on 2026-08-01; the rolling alias
+# "deepseek-v4-flash" is not bound to it and must not be used for formal runs.
+MODEL = "deepseek-v4-flash-0731"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 # "default" is the thinking mode archived with s2-noise165-r2: the variable unset.
 THINKING_MODE = "default"
@@ -235,6 +238,7 @@ def collect_state(
         "dataset_path": str(dataset),
         "runner_image": image,
         "runner_image_digest": image_id(image),
+        "watcher_image_digest": image_id(WATCHER_IMAGE),
         "agent_runtime_version": AGENT_RUNTIME_VERSION,
         "split_file_sha256": file_sha256(REPO / SPLIT_FILE),
         "sample_identity_sha256": sample_identity_hash(samples),
@@ -275,6 +279,7 @@ PROTOCOL_LABELS = {
     "Policy hash": "runner_policy_hash",
     "Broker config hash": "broker_config_hash",
     "Broker limits hash": "broker_limits_hash",
+    "Watcher image digest": "watcher_image_digest",
 }
 
 

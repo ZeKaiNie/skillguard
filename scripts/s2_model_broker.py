@@ -21,7 +21,7 @@ UPSTREAM = os.environ.get(
     "S2_UPSTREAM_URL",
     "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
 )
-ALLOWED_MODEL = os.environ.get("S2_ALLOWED_MODEL", "deepseek-v4-flash")
+ALLOWED_MODEL = os.environ.get("S2_ALLOWED_MODEL", "deepseek-v4-flash-0731")
 MAX_REQUESTS = int(os.environ.get("S2_MAX_REQUESTS_PER_SAMPLE", "64"))
 MAX_INPUT_TOKENS = int(os.environ.get("S2_MAX_INPUT_TOKENS_PER_SAMPLE", "200000"))
 MAX_OUTPUT_TOKENS = int(os.environ.get("S2_MAX_OUTPUT_TOKENS_PER_SAMPLE", "50000"))

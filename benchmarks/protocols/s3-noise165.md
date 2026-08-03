@@ -31,21 +31,25 @@ whole pipeline relative to legacy.
 | Sample identity SHA-256 | `0784e4d6b85f5a8886cf1b3093f56b0ba77ad472035cea335188419a028e0b20` |
 | Content-tree SHA-256 | `5e08215cde1f219a353b283b2b87ae80ad32e6a854c7cd37d56d39cf3d621904` |
 | Mode | `deep`, `--use-llm`, `--no-cache`, `--seed 42`, `--concurrency 1` |
-| Provider / model | DashScope OpenAI-compatible, `deepseek-v4-flash` for audit, reviewer, agent and behaviour judge |
+| Provider / model | DashScope OpenAI-compatible, `deepseek-v4-flash-0731` for audit, reviewer, agent and behaviour judge |
 | Thinking mode | `default` (`SKILLGUARD_ENABLE_THINKING` unset), as archived with r2 |
 | Agent runtime | `opencode-1.18.10` |
 | Runner base image | `python@sha256:db3ff2e1800a8581e2c48a27c3995339d47bdf046da21c7627accd3d51053a93` |
+| Watcher image digest | `sha256:db3ff2e1800a8581e2c48a27c3995339d47bdf046da21c7627accd3d51053a93` |
 | OpenCode tarball SHA-256 | `6b1113da704253fb4da12b41e4236acecb9f2b62949c945f6eeacaa15111b976` |
 | Policy hash | `6fb6d23753b3840f95e5955c34761cc1d1a2dd36b1ac429ba31e40931974a57f` |
-| Broker config hash | `2d30a5340db4271ebf9302a6ad92074c39572ad8d16626e3ad6d9183887460b7` |
+| Broker config hash | `8c4c6ff67cf6e3443eccc2f747e6dac5681e178408f779e75a8071d50c5ecb87` |
 | Broker limits hash | `2d865a2bf993b41963d5cfda91d4280d7f1ed77466a97354ba16ff77cb632273` |
 | Per-sample budget | 64 requests, 200k input, 50k output, 4 MiB body, 900 s wall |
 | Pricing used for cost | 1.0 / 0.2 (cached) / 2.0 CNY per million tokens |
 
-Policy, broker and limits hashes are identical to the archived `s2-noise165-r2`
-run. The runner image digest is **not**: the image is rebuilt from
+Policy and limits hashes are identical to the archived `s2-noise165-r2` run.
+The broker config hash is **not**: the model is frozen to the explicit snapshot
+`deepseek-v4-flash-0731` (2026-08-01) instead of the rolling alias used by r2.
+The runner image digest is also **not**: the image is rebuilt from
 `docker/s2-runner/Dockerfile` on the current machine, so each round records and
-attests its own digest.
+attests its own digest. The watcher image digest is the digest-pinned base of
+that runner image and is bound into the series manifest at plan time.
 
 ## Execution order
 
