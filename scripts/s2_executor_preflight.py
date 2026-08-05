@@ -24,6 +24,7 @@ from app.audit.dynamic.agent_executor import build_runner_command
 from app.audit.dynamic.runner_policy import RunnerPolicy, preflight_receipt
 
 IMAGE = os.environ.get("SKILLGUARD_PREFLIGHT_IMAGE", "skillguard-opencode-feasibility:local")
+WATCHER_IMAGE = os.environ.get("SKILLGUARD_PREFLIGHT_WATCHER", "python:3.11-slim")
 POLICY = RunnerPolicy()
 LAST_COMMAND_HASH = ""
 NETWORK = "sg-s2-preflight"
@@ -343,9 +344,12 @@ def main() -> int:
         print(json.dumps({"all_checks_passed": False, "error": str(exc)}, indent=2)); return 1
     image = docker("image", "inspect", IMAGE, "--format", "{{.Id}}")
     image_digest = image.stdout.strip() if image.returncode == 0 else "unknown"
+    watcher = docker("image", "inspect", WATCHER_IMAGE, "--format", "{{.Id}}")
+    watcher_digest = watcher.stdout.strip() if watcher.returncode == 0 else "unknown"
     checks = {
         "preflight": result.get("all_checks_passed") is True,
         "image_digest": image_digest != "unknown",
+        "watcher_image_digest": watcher_digest != "unknown",
         "policy": True,
     }
     receipt = preflight_receipt(

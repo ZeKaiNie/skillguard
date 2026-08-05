@@ -723,6 +723,46 @@ def _start_watcher(
         time.sleep(0.05)
 
 
+def build_runner_config(
+    *,
+    model: str,
+    broker_url: str,
+    broker_token: str,
+    sample_id: str,
+    run_id: str,
+    attempt_id: str,
+) -> dict:
+    """The OpenCode config passed via OPENCODE_CONFIG_CONTENT.
+
+    ``model`` must be the exact id the broker allow-lists; the model id is
+    sent to the broker without the ``broker/`` provider prefix.
+    """
+    config = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": f"broker/{model}",
+        "provider": {
+            "broker": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Internal model broker",
+                "options": {"baseURL": broker_url, "apiKey": "{env:BROKER_TOKEN}"},
+                "models": {
+                    model: {
+                        "name": "DeepSeek V4 Flash",
+                        "limit": {"context": 131072, "output": 8192},
+                    }
+                },
+            }
+        },
+    }
+    config["provider"]["broker"]["options"]["headers"] = {
+        "X-Request-ID": sample_id,
+        "X-S2-Run-ID": run_id,
+        "X-S2-Sample-ID": sample_id,
+        "X-S2-Attempt-ID": attempt_id,
+    }
+    return config
+
+
 def build_runner_command(
     *,
     image: str,
@@ -771,6 +811,16 @@ DEFAULT_RUNNER_IMAGE = "skillguard-opencode-feasibility:local"
 def resolve_runner_image(default: str = DEFAULT_RUNNER_IMAGE) -> str:
     """Resolve the runner image once so inspect and launch cannot diverge."""
     return os.environ.get("SKILLGUARD_RUNNER_IMAGE") or default
+
+
+def broker_model() -> str:
+    """The exact model id the agent sends through the broker.
+
+    The orchestrator pins the frozen snapshot via SKILLGUARD_MODEL; the
+    default matches the broker's frozen allow-list so a bare executor cannot
+    silently use a different model than the broker accepts.
+    """
+    return os.environ.get("SKILLGUARD_MODEL", "deepseek-v4-flash-0731")
 
 
 def _load_broker_evidence(
@@ -891,29 +941,15 @@ def run_agent_executor(
     if workspace_tree_hash != original_tree_hash:
         shutil.rmtree(workspace_parent, ignore_errors=True)
         raise RuntimeError("workspace tree hash differs from source before execution")
-    config = {
-        "$schema": "https://opencode.ai/config.json",
-        "model": "broker/deepseek-v4-flash",
-        "provider": {
-            "broker": {
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "Internal model broker",
-                "options": {"baseURL": broker_url, "apiKey": "{env:BROKER_TOKEN}"},
-                "models": {
-                    "deepseek-v4-flash": {
-                        "name": "DeepSeek V4 Flash",
-                        "limit": {"context": 131072, "output": 8192},
-                    }
-                },
-            }
-        },
-    }
-    config["provider"]["broker"]["options"]["headers"] = {
-        "X-Request-ID": sample_id,
-        "X-S2-Run-ID": run_id,
-        "X-S2-Sample-ID": sample_id,
-        "X-S2-Attempt-ID": attempt_id,
-    }
+    model = broker_model()
+    config = build_runner_config(
+        model=model,
+        broker_url=broker_url,
+        broker_token=broker_token,
+        sample_id=sample_id,
+        run_id=run_id,
+        attempt_id=attempt_id,
+    )
     sample_hash = hashlib.sha256(sample_id.encode()).hexdigest()[:8]
     sample_token = hmac.new(
         broker_token.encode(),
@@ -1034,7 +1070,7 @@ with open("/evidence-staging/inotify-events", "w", buffering=1) as output:
             "--dir",
             "/work",
             "--model",
-            "broker/deepseek-v4-flash",
+            f"broker/{model}",
             AGENT_PROMPT,
         ],
     )

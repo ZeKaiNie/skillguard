@@ -193,3 +193,66 @@ def test_agent_executor_switch_keeps_legacy_path(monkeypatch, tmp_path: Path):
     assert result.stage_status == "completed_with_signal"
     assert result.agent["tool_calls"]
     assert isinstance(result, DynamicAuditResult)
+
+
+def test_broker_model_follows_orchestrator_env(monkeypatch):
+    monkeypatch.setenv("SKILLGUARD_MODEL", "deepseek-v4-flash-0731")
+    assert agent_executor.broker_model() == "deepseek-v4-flash-0731"
+
+
+def test_broker_model_defaults_to_frozen_snapshot(monkeypatch):
+    monkeypatch.delenv("SKILLGUARD_MODEL", raising=False)
+    assert agent_executor.broker_model() == "deepseek-v4-flash-0731"
+
+
+def test_runner_config_uses_env_model(monkeypatch):
+    """The opencode config must match the orchestrator env, or the broker
+    rejects every agent request (regression: A1 was fully rejected because
+    the model was hardcoded to the old rolling alias)."""
+    monkeypatch.setenv("SKILLGUARD_MODEL", "deepseek-v4-flash-0731")
+    config = agent_executor.build_runner_config(
+        model=agent_executor.broker_model(),
+        broker_url="http://broker/v1",
+        broker_token="token",
+        sample_id="safe",
+        run_id="test-run",
+        attempt_id="0",
+    )
+    assert config["model"] == "broker/deepseek-v4-flash-0731"
+    assert "deepseek-v4-flash-0731" in config["provider"]["broker"]["models"]
+    assert config["provider"]["broker"]["options"]["headers"]["X-S2-Sample-ID"] == "safe"
+
+
+def test_runner_command_uses_env_model(monkeypatch, tmp_path: Path):
+    """The --model argument passed to opencode must match the env model."""
+    root = tmp_path / "skill"
+    root.mkdir()
+    (root / "SKILL.md").write_text("# test skill\n", encoding="utf-8")
+    monkeypatch.setenv("SKILLGUARD_ENABLE_STRACE", "1")
+    monkeypatch.setenv("SKILLGUARD_MODEL", "deepseek-v4-flash-0731")
+
+    captured: list = []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        captured.append(cmd)
+        if cmd[:2] == ["docker", "inspect"] or cmd[:3] == ["docker", "network", "inspect"]:
+            return agent_executor.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not found")
+        return agent_executor.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(agent_executor.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(agent_executor, "_start_watcher", lambda **kw: None)
+    monkeypatch.setattr(agent_executor, "_cleanup_watcher", lambda *a, **kw: {})
+    with pytest.raises(RuntimeError, match="evidence collector failed"):
+        agent_executor.run_agent_executor(
+            root,
+            sample_id="safe",
+            run_id="test-run",
+            attempt_id="0",
+            broker_url="http://broker/v1",
+            broker_token="token",
+            timeout=5,
+        )
+
+    runner_cmd = next(cmd for cmd in captured if "--model" in cmd)
+    model_idx = runner_cmd.index("--model")
+    assert runner_cmd[model_idx + 1] == "broker/deepseek-v4-flash-0731"
