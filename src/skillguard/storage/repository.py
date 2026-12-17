@@ -486,6 +486,14 @@ class SQLiteStore:
             raise NotFoundError(f"audit report not found: {audit_id}")
         return report
 
+    def list_pending_reports(self) -> list[dict[str, Any]]:
+        """Return queued or running reports so a fresh process can resume them."""
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT report_json FROM audit_reports WHERE status IN ('queued','running') ORDER BY created_at ASC"
+            ).fetchall()
+        return [_loads(row[0], {}) for row in rows]
+
     def list_reports(self, skill_id: str, *, limit: int = 50, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
         with self.connection() as db:
             total = int(db.execute("SELECT COUNT(*) FROM audit_reports WHERE skill_id = ?", (skill_id,)).fetchone()[0])
