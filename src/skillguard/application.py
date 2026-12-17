@@ -21,10 +21,10 @@ def default_data_dir() -> Path:
 
 
 def create_app(*, store: Any | None = None, data_dir: str | Path | None = None) -> FastAPI:
-    """Compose HTTP API and static UI without contacting external services.
+    """Compose the HTTP API and bundled workbench without external services.
 
-    Store injection keeps API tests isolated; normal runs persist under the user data
-    directory and bind to loopback in ``__main__``.
+    The API application is the application returned to ASGI. Keeping the same app
+    preserves its exception handlers, middleware, lifespan, and streaming responses.
     """
     if store is None:
         root = Path(data_dir).expanduser().resolve() if data_dir else default_data_dir()
@@ -33,34 +33,38 @@ def create_app(*, store: Any | None = None, data_dir: str | Path | None = None) 
 
     from skillguard.http_api import create_api
 
-    app = FastAPI(title="SkillGuard", version=__version__)
-    api = create_api(store=store)
-    if isinstance(api, FastAPI):
-        for route in api.router.routes:
-            app.router.routes.append(route)
-    elif hasattr(api, "routes"):
-        app.include_router(api)
-    else:
-        raise TypeError("create_api must return a FastAPI router or application")
+    app = create_api(store=store, version=__version__)
+    if not isinstance(app, FastAPI):
+        raise TypeError("create_api must return the composed FastAPI application")
 
     @app.get("/health", include_in_schema=False)
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
-    dist = Path(__file__).resolve().parents[2] / "web-dist"
-    if dist.is_dir() and (dist / "index.html").is_file():
-        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+    # Keep the bundle inside the importable package so wheel installs include the
+    # same workbench that source checkouts serve. Vite writes here during release builds.
+    dist = Path(__file__).resolve().parent / "web_dist"
+    index_path = dist / "index.html"
+    if index_path.is_file():
+        assets = dist / "assets"
+        if assets.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets), name="assets")
 
         @app.get("/", include_in_schema=False)
         async def index() -> FileResponse:
-            return FileResponse(dist / "index.html")
+            return FileResponse(index_path)
 
         @app.get("/{path:path}", include_in_schema=False)
         async def spa_fallback(path: str) -> FileResponse:
+            # An unknown API path must remain an API 404 instead of returning HTML.
+            if path == "api" or path.startswith("api/"):
+                from fastapi import HTTPException
+
+                raise HTTPException(status_code=404, detail="Not found")
             candidate = (dist / path).resolve()
             if candidate.is_relative_to(dist.resolve()) and candidate.is_file():
                 return FileResponse(candidate)
-            return FileResponse(dist / "index.html")
+            return FileResponse(index_path)
 
     app.state.store = store
     return app

@@ -26,6 +26,9 @@ skillguard = "skillguard.__main__:main"
 package-dir = {"" = "src"}
 include-package-data = true
 
+[tool.setuptools.package-data]
+skillguard = ["web_dist/*", "web_dist/assets/*", "web_dist/assets/**/*"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

@@ -30,7 +30,7 @@ src/skillguard/
   sandbox/                 Consent checks, Docker runner, bounded trace parser
   fixtures/                Safe and harmless simulated-risk examples
 web/                       React/TypeScript UI, design tokens, Vite config
-web-dist/                  Generated production bundle served by FastAPI
+src/skillguard/web_dist/   Generated bundle included in the Python package and served by FastAPI
 tests/unit/                Parser, rules, score, storage, sandbox tests
 tests/api/                 HTTP, persistence, and SSE integration tests
 tests/e2e/                 Browser-facing smoke workflow
