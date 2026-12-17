@@ -178,7 +178,8 @@ Include one safe writing helper, one prompt-injection/concealed-command risk, an
 
 ## Audit-engine design decisions
 
-The requested private reference was available and read across its README, architecture/docs, audit implementation snapshot, and relevant verification tests. This plan records only our own conclusions and does not copy reference code or wording.
+The design favors evidence that can be independently checked and a report that
+remains useful when an optional audit layer cannot complete.
 
 - Preserve provenance from imported file and line to every finding. Keep stated instructions, static code evidence, observed runtime attempts, and model interpretation distinguishable.
 - Execute only a hash-verified snapshot; isolate the original, bound writable areas and resources, expose collector limits, and verify teardown. These are report semantics, not hidden implementation details.
@@ -192,9 +193,23 @@ Test real parser metadata/line mapping, rule positives and benign counterexample
 
 Before each release PR: run required suites and UI production build; start the server; curl health, overview, example import, audit, report, and exports; open the served UI; complete a fixture audit while confirming streamed stages and findings; restart and verify persistence. If Docker is unavailable, confirm dynamic reports unavailable without running a fallback. Arrange independent review by someone who did not write the audited core.
 
-## Audit-engine design lessons from the private reference
+## Audit evidence and interruption behavior
 
-The reference was read as a design study only: README, research architecture and handoff documents, the static-read and execution-recheck modules, evidence/projection helpers, and the related tests. SkillGuard deliberately does not implement its selective-execution method, disagreement gate, screening rules, or research workflow. The useful conclusions for this product are: freeze and hash the exact input before any stage; carry source path and line provenance through every transformation; keep parser failure, unavailable collection, and model uncertainty explicit; distinguish source text, model interpretation, and observed runtime events; persist each event before emitting it so an interrupted timeline can be replayed; reject claims that cannot be matched to bounded evidence; and make resume/idempotency rules visible in the report. SkillGuard improves on the reference workflow for this product by using deterministic local static rules as the primary verdict, keeping optional dynamic execution opt-in and fail-closed, and merging optional LLM findings only when they cite matching source evidence.
+Each report is bound to a canonical hash of the imported snapshot. Findings
+preserve their source type and provenance; runtime observations use explicit
+runtime paths when no source line can be attributed. Parser errors, unscanned
+files, unavailable collectors, and incomplete model review remain visible so a
+missing observation cannot be read as a clean result. Events are committed
+before they are streamed, which lets clients reconnect and replay the durable
+timeline. If the server stops during an audit, startup marks the report partial
+and explains that the user can start a new audit; it never silently retries an
+optional execution or transmission stage after a restart.
+
+Static rules establish the default verdict. Dynamic traces add observations only
+after explicit consent and only from the verified snapshot. LLM findings join the
+common report only when their quoted source path and line match that snapshot, and
+they cannot remove or downgrade static findings. These boundaries keep evidence
+reviewable and make each optional layer's limits explicit.
 
 ## Work roster and exclusive ownership
 
