@@ -282,7 +282,7 @@ def test_script_timeout_is_partial_and_container_is_removed(monkeypatch):
             wait_count += 1
             if wait_count == 2:
                 raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 1))
-            return subprocess.CompletedProcess(args, 0, stdout=b"124\n", stderr=b"")
+            return subprocess.CompletedProcess(args, 0, stdout=(b"0\n" if wait_count == 1 else b"124\n"), stderr=b"")
         if args[1] == "cp":
             Path(args[-1]).write_bytes(b"")
             return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
