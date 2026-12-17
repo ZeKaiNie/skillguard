@@ -43,6 +43,10 @@ def create_app(*, store: Any | None = None, data_dir: str | Path | None = None) 
     else:
         raise TypeError("create_api must return a FastAPI router or application")
 
+    @app.get("/health", include_in_schema=False)
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "version": __version__}
+
     dist = Path(__file__).resolve().parents[2] / "web-dist"
     if dist.is_dir() and (dist / "index.html").is_file():
         app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
@@ -57,10 +61,6 @@ def create_app(*, store: Any | None = None, data_dir: str | Path | None = None) 
             if candidate.is_relative_to(dist.resolve()) and candidate.is_file():
                 return FileResponse(candidate)
             return FileResponse(dist / "index.html")
-
-    @app.get("/health", include_in_schema=False)
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
 
     app.state.store = store
     return app
