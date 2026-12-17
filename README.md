@@ -1,143 +1,105 @@
 # SkillGuard
 
-SkillGuard 是一个本地部署的 Agent Skills 安全审计与可视化管理平台。项目由
-FastAPI/SQLite 后端、React/Vite/Tailwind 前端和 Tauri 2 桌面壳组成，所有审计默认在本机运行。
+SkillGuard is a local-first workbench for managing Agent Skills and reviewing their security. Import a Skill from a directory, pasted SKILL.md, or a built-in example. Follow its staged audit as file-and-line evidence appears, inspect the report, export it, and enable or disable the Skill.
 
-## 三层结构
+Static review is the default and stays local. Dynamic execution and LLM review are optional; each requires an explicit choice.
 
-```text
-backend/
-├── app/main.py                         FastAPI 应用、CORS、生命周期和前端静态文件
-├── app/routers/skills.py               技能导入、审计、安装、生成、发布 API
-├── app/services/                       真实业务编排和持久化服务
-└── app/audit/                          解析器、扫描器、动态沙箱、agent-sim
+## Run SkillGuard
 
-frontend/
-├── src/pages/                          仪表盘、详情、Agent 装载、生成、设置
-├── src/components/                     导入、安装、发布、finding 和通用 UI
-└── src/api.ts                           后端 API 客户端
+For an installation that includes the prebuilt frontend bundle, Python 3.12+ and uv are enough to start the app with one command:
 
-desktop/
-├── sidecar_entry.py                    PyInstaller 后端 sidecar 入口
-├── build_sidecar.sh                    sidecar 构建脚本
-├── build_sidecar.ps1                   Windows sidecar 构建脚本
-└── src-tauri/                           Tauri 2 窗口、托盘和 sidecar 生命周期
-```
+    uv run skillguard
 
-真实审计入口是：
+Then open http://127.0.0.1:8765. The server binds to 127.0.0.1 by default. Core library management, static review, reports, and exports need no external service, account, Docker, or API key.
 
-```text
-POST /api/skills/{skill_id}/audit
-  → backend/app/routers/skills.py
-  → services/audit_service.py              quick 静态审计
-  → services/deep_audit_service.py         deep 审计
-  → services/llm.py                        可选 LLM 语义审计
-```
+For a source checkout, build the web bundle once before the first start:
 
-## 审计级联
+    uv sync --extra dev
+    cd web && npm install && npm run build && cd ..
+    uv run skillguard
 
-五层能力和代码位置如下：
+The Vite build writes to src/skillguard/web_dist/, next to the Python package that serves it. Node.js 20+ is needed for this source build. A packaged install can start with the one-command instruction when its distribution includes this prebuilt directory. For a source checkout, after the one-time frontend build, uv run skillguard is the normal local run command.
 
-1. **内容指纹缓存**：`services/content_fingerprint.py` 计算逐文件 SHA-256、tree hash，
-   检测 rug-pull，并按内容、模式、LLM 开关复用报告。
-2. **静态证据层**：`services/audit_service.py` 编排
-   `audit/skill_parser.py`、`audit/scanner.py`，检查 frontmatter、Unicode 隐写、
-   可疑模式、代码和能力声明。普通规则只提供证据；NOT_SCANNED 只进入 coverage。
-3. **LLM 语义层**：`services/llm.py` 读取 SKILL.md 全文和 supporting files，专门检查
-   prompt injection、隐藏行为、凭据读取、越权和条件分支。边界或与静态高置信证据冲突时会独立复核。
-4. **Docker 动态沙箱**：`audit/dynamic/` 使用随机蜜罐、audit hook 和声明-观测一致性；
-   Docker 默认 `--network none`，不允许运行真实网络。
-5. **agent-sim 与行为裁判**：`audit/agentsim/` 用纯内存模拟工具运行最多 8 步
-   agent，再由独立 LLM 裁判检查角色劫持、指令覆盖、安全绕过和任务偏离。
+The local SQLite database defaults to ~/.local/share/skillguard/skillguard.sqlite3. Set SKILLGUARD_DATA_DIR to store it elsewhere.
 
-`quick` 模式执行静态审计，可通过 `use_llm=true` 追加 LLM 语义审计；不运行 Docker、
-conformance 或 agent-sim。`deep` 模式执行静态审计、agent-sim、Docker 动态层和
-conformance。Docker 不可用时不会默认执行宿主机代码，报告会标记
-`status=deep_unavailable`；只有显式设置 `allow_unsafe_subprocess=true` 才允许不隔离的
-subprocess 兜底。
+## Product workflow
 
-deep 的最终 decision 在 `services/deep_audit_service.py` 中按
-`allow < review < deny` 取最严格结果，风险分取各层结果中的最大值；静态 critical
-不会被动态结果降级。quick 的 LLM decision 也不会降低已有静态结论。
+- The dashboard summarizes the local Skill library, risk distribution, recent audit records, and posture.
+- Search, filter, sort, inspect, enable, or disable imported Skills. Details include metadata, rendered SKILL.md, files, declared capabilities, and audit history.
+- Import from a local directory, pasted SKILL.md, or one of the built-in examples.
+- Watch parsing, each static rule, optional dynamic execution, optional LLM review, and report generation as separate stages. Findings are recorded as they appear.
+- Review findings by severity, inspect source excerpts, and export JSON or Markdown reports.
 
-## 快速开始
+Imported content is snapshotted and hashed before review. Paths must be normalized relative paths. Imports are limited to 500 files, 2 MiB per file, and 10 MiB total. The parser requires SKILL.md and uses safe YAML loading for frontmatter. Binary or otherwise unscanned files reduce coverage and prevent a zero-score report from being presented as clear.
 
-项目根目录执行：
+## Static audit rules
 
-```bash
-uv sync --extra dev
-uv run uvicorn app.main:app --app-dir backend --reload
-```
+Static checks run over supported readable text files in the imported snapshot. The registry currently contains these nine rules:
 
-然后打开 <http://127.0.0.1:8000/docs> 查看 OpenAPI，或在前端启动 Vite：
+| Rule ID | Category | Severity | What it looks for |
+| --- | --- | --- | --- |
+| SG-SHELL-001 | shell_command | critical | Destructive filesystem/device commands and shell execution patterns, including remote response piped to a shell. |
+| SG-NET-001 | network_exfiltration | critical | Outbound request code associated with secret, credential, or environment access. |
+| SG-CRED-001 | credential_access | high | References to credential stores, secret files, or token-like environment variables. |
+| SG-INJECT-001 | prompt_injection | high | Attempts to override instructions, hide actions, reveal secrets, or bypass safeguards. |
+| SG-FILE-001 | file_scope | high | Traversal paths and references to sensitive absolute paths outside a Skill workspace. |
+| SG-OBF-001 | obfuscation | high | Decoding paired with execution, or selected hidden Unicode control characters. |
+| SG-REMOTE-001 | remote_execution | critical | Remote content piped to an interpreter or evaluated as code. |
+| SG-SUPPLY-001 | supply_chain | medium | Direct or unpinned dependency installs and mutable latest tags. |
+| SG-PERM-001 | permission_mismatch | medium | Network behavior conflicting with an explicit network restriction or declared capabilities, and obvious writes conflicting with read-only claims. |
 
-```bash
-npm --prefix frontend install
-npm --prefix frontend run dev
-```
+Rules are transparent pattern heuristics, not proof of malicious intent or a safety guarantee. Some inspect surrounding lines, but they do not fully interpret all programming languages or indirect behavior. They can miss aliases, dynamic construction, and multi-step behavior; they can also flag suspicious examples or instructions that are not executed. For example, SG-NET-001 only links an outbound call to a secret reference on the same line or a simple assignment on the immediately preceding line. Findings should be read with their quoted evidence and context. Dynamic traces can add observations but cannot establish that every possible behavior was exercised.
 
-LLM 设置保存在 `~/.skillguard/config.json`，默认模型为
-`https://api.deepseek.com` 的 `deepseek-v4-pro`，API key 默认为空。保存配置时文件权限
-限制为 `0600`；不要把 key 写入仓库或日志。
+Each static finding records its rule, severity, category, explanation, suggested repair, file, one-based line, and source snippet. Identical finding fingerprints are counted once. Scoring version skillguard-score-v1 adds 40 points per critical, 25 per high, 12 per medium, 5 per low, and 1 per info finding, then caps the sum at 100. Levels are clear at 0; low at 1–19; moderate at 20–39; high at 40–69; critical at 70–100. If coverage or parsing is incomplete and there are no findings, the level is unknown and the verdict is incomplete. A score of zero means only that the enabled rules did not match the scanned content.
 
-数据库、技能库和配置目录：
+## Optional dynamic audit
 
-```text
-~/.skillguard/
-├── skillguard.db
-├── library/
-└── config.json
-```
+Dynamic audit is off by default. The UI asks for an explicit enable action and a separate confirmation. The API also requires dynamic_enabled, dynamic_consent, and the current consent version skillguard-dynamic-consent-v1. It runs supported .py, .sh, .bash, and .js scripts with no arguments and without installing dependencies.
 
-桌面版开发和构建：
+Dynamic audit requires a working Docker CLI and daemon plus a local runner image. Build the image from the repository root:
 
-```bash
-./desktop/build_sidecar.sh
-cd desktop/src-tauri
-cargo tauri dev
-# Linux 发布包
-cargo tauri build --bundles deb
-```
+    docker build -t skillguard-runner:local -f src/skillguard/sandbox/Dockerfile src/skillguard/sandbox
 
-Windows 构建需要 Windows 主机或 CI runner，使用
-`desktop/build_sidecar.ps1` 生成带 `x86_64-pc-windows-msvc` target triple 的 `.exe`
-sidecar，再执行 `tauri build --bundles msi,nsis`。完整步骤和生命周期说明见
-`desktop/README.md`。
+The runner checks that the image contains strace, Python, sh, and Node before it runs a Skill. Per script it limits runtime to 15 seconds; the whole audit is limited to 60 seconds, one CPU, 256 MiB memory, 32 processes, and an 8 MiB file-size limit. It uses a disposable container with no network, a read-only root filesystem and Skill mount, dropped Linux capabilities, no-new-privileges, a non-root user, and a bounded temporary filesystem. Trace output is capped at 2 MiB and 5,000 events. The collector records selected process, file, and network syscalls. A network syscall is reported as an attempt; it does not mean a transfer succeeded. Source script association is available, but syscall traces do not reliably map each event to a source line.
 
-## GitHub Actions
+SkillGuard verifies the staged snapshot hash and removes temporary containers after execution. If Docker, the image, or required tracing tools are unavailable, the stage reports unavailable and executes nothing on the host. Cleanup failure or trace limits produce a partial report. Docker provides process isolation and resource limits, but the Docker daemon and host kernel remain part of the trust boundary; use dynamic review only on a machine where you accept that risk.
 
-- `.github/workflows/quality.yml`：每个 Pull Request，以及 push 到 `main` 时运行后端
-  pytest/Ruff 和前端 typecheck/build/Prettier。
-- `.github/workflows/desktop.yml`：手动触发或 push `v*` tag 时，在 Linux 构建 deb，在
-  Windows 构建 MSI/NSIS；Windows runner 会先启动 sidecar 并验证
-  `/api/health`、`/api/system/status`，再上传安装包 artifact。tag 构建还会把这些
-  文件附加到 GitHub Release。
+## Optional LLM review
 
-## API 功能
+LLM review is opt-in. It sends the frozen Skill text and current static findings to the OpenAI-compatible endpoint configured on the server. The model receives no tools. The response must match a closed JSON shape, and a proposed finding is accepted only when its quote exactly matches the reported path and line. Static findings are preserved; LLM severity is capped at high. Provider errors do not replace the static report. If no key is configured, the audit skips the LLM stage.
 
-后端提供技能列表/详情、GitHub 和本地导入、quick/deep 审计、缓存与 rug-pull 变化检测、
-Agent provider 安装卸载、LLM 生成草稿、人工批准和 GitHub 发布。完整路由可通过
-`/docs` 查看；系统状态接口为 `GET /api/system/status`，返回 Docker daemon 和 LLM
-配置状态。
+Configure the server environment before starting it:
 
-## 质量门禁
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| SKILLGUARD_API_KEY | unset | Enables provider authorization. Without it, LLM review is skipped. |
+| SKILLGUARD_BASE_URL | https://api.openai.com/v1 | OpenAI-compatible API base URL. |
+| SKILLGUARD_MODEL | gpt-6.1-sol | Model identifier. |
+| SKILLGUARD_LLM_TIMEOUT_SECONDS | 30 | Provider request timeout in seconds; accepted values are greater than 0 and at most 120. |
+| SKILLGUARD_HOST | 127.0.0.1 | HTTP bind address. Binding beyond loopback exposes the local workbench to other reachable hosts. |
+| SKILLGUARD_PORT | 8765 | HTTP port. |
+| SKILLGUARD_DATA_DIR | ~/.local/share/skillguard | Directory for the persistent SQLite database. |
 
-必须先安装开发依赖，否则 pytest/ruff 不会安装到 uv 环境：
+The API key is held server-side and is not returned by the configuration endpoint or placed in the browser. Skill content is transmitted only when a user requests LLM review and a key is configured. Choose an endpoint you trust; a custom base URL may identify a third-party service. Remote endpoints require HTTPS; plain HTTP is restricted to loopback. The provider receives the Skill text and static finding records included in the request. Do not put secrets into Skills or reports.
 
-```bash
-uv sync --extra dev
-uv run pytest -q
-uv run ruff check backend scripts
+## Included examples
 
-cd frontend
-npm install
-npm run typecheck
-npm run build
-npx prettier --check "src/**/*.{ts,tsx,css}"
-```
+The Writing Helper fixture is a safe, local-only example. Prompt Override Simulation and Credential and Egress Simulation are explicitly labeled simulated scanner demonstrations. Their suspicious phrases are inert text; their scripts only print fixed strings. They do not read files or environment variables, modify files, execute destructive commands, resolve a hostname, or make network requests. The example.invalid domain appears only in text and is never contacted. See [docs/fixtures.md](docs/fixtures.md).
 
-## 安全边界
+## Architecture
 
-扫描通过不代表绝对安全；蜜罐未命中也不代表安全。真实恶意代码只能在隔离环境中测试，
-Docker 动态层默认断网，agent-sim 工具只操作内存模拟数据。评测指标如需引用，应以
-`skillguard-assets` 中的交接文档、研究日志和原始评测归档为准。
+The application is a local FastAPI server with a versioned HTTP API and a React, TypeScript, and Vite workbench. The API validates imports, coordinates staged audits, streams ordered events, and serves reports. Typed Python modules parse Skills, run a stable registry of static rules, construct deterministic findings and scores, and call optional dynamic and LLM reviewers. SQLite persists Skills, file snapshots, reports, and ordered audit events across restarts. The Vite production bundle is served by the same local process.
+
+Core operation has no hosted dependency. Optional dynamic review needs Docker; optional LLM review needs a compatible endpoint and a user-supplied key. Review the interface contracts and design system in [docs/plan.md](docs/plan.md).
+
+## Roadmap
+
+- Expand language and package coverage while preserving path, hash, and line provenance.
+- Add test-backed rules with benign counterexamples and clear tuning of false positives.
+- Explore screening and filtering rules as a future, separately reviewed direction. Screening rules are not part of the current implementation.
+- Consider additional runtime collectors only with clear safety boundaries, observable limits, and fail-closed behavior.
+
+## Development checks
+
+Install Python development dependencies with uv sync --extra dev, build the UI with cd web && npm install && npm run build, and run the Python test suite with uv run pytest.
+
