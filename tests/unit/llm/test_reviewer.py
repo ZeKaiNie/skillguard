@@ -1,4 +1,5 @@
 import json
+import urllib.error
 
 from skillguard.llm import LLMConfig, review_skill
 from skillguard.llm.reviewer import _line_quote_matches
@@ -162,3 +163,25 @@ def test_oversize_snapshot_is_not_sent_to_provider():
     assert result.status == "unavailable"
     assert calls == []
     assert "no content was sent" in result.note
+
+
+def test_http_transport_refuses_redirects_so_auth_cannot_follow_provider_redirect(monkeypatch):
+    import skillguard.llm.reviewer as reviewer
+
+    captured = {}
+
+    class Opener:
+        def open(self, request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 302, "redirect", {}, None)
+
+    def build_opener(handler):
+        captured["handler"] = handler
+        return Opener()
+
+    monkeypatch.setattr(reviewer.urllib.request, "build_opener", build_opener)
+    response = reviewer._http_transport(
+        "https://provider.example/v1/chat/completions",
+        {"Authorization": "Bearer never-forward"}, b"{}", 1.0,
+    )
+    assert response.status == 302
+    assert captured["handler"].redirect_request(None, None, 302, "redirect", {}, "https://other.example/") is None

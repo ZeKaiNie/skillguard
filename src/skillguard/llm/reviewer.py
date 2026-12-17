@@ -148,8 +148,16 @@ Transport = Callable[[str, Mapping[str, str], bytes, float], _HttpResponse | tup
 
 def _http_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> _HttpResponse:
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request: Any, fp: Any, code: int, msg: str,
+                             headers: Any, new_url: str) -> None:
+            # Never forward an Authorization header to a redirect target.
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             payload = response.read(MAX_RESPONSE_BYTES + 1)
             if len(payload) > MAX_RESPONSE_BYTES:
                 raise ValueError("provider response exceeded the size limit")
