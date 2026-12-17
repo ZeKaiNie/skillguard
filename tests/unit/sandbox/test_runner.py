@@ -91,6 +91,16 @@ def test_no_scripts_is_a_real_complete_skip_without_docker():
     call.assert_not_called()
 
 
+def test_unsupported_script_extensions_are_reported_complete_without_docker():
+    files = {"SKILL.md": "---\nname: demo\n---\nhello", "run.rb": "puts 'must not run'"}
+    with patch("skillguard.sandbox.runner.subprocess.run") as call:
+        result = authorized(files)
+    assert result.status == result.collector_status == "complete"
+    assert result.executed is False
+    assert "No Python, shell, or JavaScript scripts" in (result.detail or "")
+    call.assert_not_called()
+
+
 def test_missing_docker_is_unavailable_and_never_runs_host_interpreter():
     files = {"run.py": "raise RuntimeError('must not run here')"}
     with patch("skillguard.sandbox.runner.shutil.which", return_value=None), patch("skillguard.sandbox.runner.subprocess.run") as call:
