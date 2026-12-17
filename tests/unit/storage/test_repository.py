@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from skillguard.audit.parser import parse_skill
 from skillguard.storage import ContentMismatchError, NotFoundError, SQLiteStore, StorageError
 
 
@@ -83,6 +84,13 @@ def test_snapshot_hash_is_order_independent_and_actual_bytes_are_checked():
         digest.update(len(payload).to_bytes(8, "big"))
         digest.update(payload)
     assert first["content_sha256"] == digest.hexdigest()
+    parsed = parse_skill(
+        {
+            "SKILL.md": b"---\nname: hello\ndescription: A helper\n---\nSay hello.\n",
+            "assets/icon.bin": b"\x00\xfficon",
+        }
+    )
+    assert parsed.content_sha256 == first["content_sha256"]
     with pytest.raises(StorageError, match="file hash mismatch"):
         store.create_skill(
             {"id": "bad", "name": "Bad"},
@@ -97,6 +105,47 @@ def test_path_traversal_and_missing_skill_markdown_are_rejected():
     with pytest.raises(StorageError, match="SKILL.md is required"):
         store.create_skill({"id": "bad"}, [{"path": "readme.txt", "text_content": "x"}])
     assert store.get_skill("bad") is None
+
+
+def test_file_directory_prefix_conflicts_are_rejected():
+    store = SQLiteStore(":memory:")
+    with pytest.raises(StorageError, match="both a file and a directory"):
+        store.create_skill(
+            {"id": "prefix-conflict"},
+            [
+                {"path": "SKILL.md", "text_content": "name: example"},
+                {"path": "assets", "text_content": "this is a file"},
+                {"path": "assets-extra.txt", "text_content": "separate file"},
+                {"path": "assets/icon.bin", "binary": True, "bytes": b"icon"},
+            ],
+        )
+    assert store.get_skill("prefix-conflict") is None
+
+
+def test_utf8_bytes_are_text_unless_explicitly_marked_binary():
+    store = SQLiteStore(":memory:")
+    saved = store.create_skill(
+        {"id": "utf8-bytes"},
+        [
+            {"path": "SKILL.md", "content": b"---\nname: bytes\n---\nhello\n"},
+            {"path": "notes.txt", "content": "café".encode("utf-8")},
+            {"path": "assets/icon.bin", "content": b"icon", "binary": True},
+            {"path": "assets/raw.bin", "content": b"\xff\x00"},
+        ],
+    )
+    by_path = {item["path"]: item for item in saved["files"]}
+    skill_md = by_path["SKILL.md"]
+    notes = by_path["notes.txt"]
+    icon = by_path["assets/icon.bin"]
+    raw = by_path["assets/raw.bin"]
+    assert skill_md["binary"] is False
+    assert skill_md["text_content"].startswith("---\nname: bytes")
+    assert notes["binary"] is False
+    assert notes["text_content"] == "café"
+    assert icon["binary"] is True
+    assert base64.b64decode(icon["binary_content_base64"]) == b"icon"
+    assert raw["binary"] is True
+    assert base64.b64decode(raw["binary_content_base64"]) == b"\xff\x00"
 
 
 def test_duplicate_snapshot_paths_roll_back_skill_and_files():

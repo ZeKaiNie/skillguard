@@ -6,12 +6,12 @@ snapshot identified by its content hash; reports and timeline events are appenda
 and replayable across process restarts."""
 from __future__ import annotations
 
-import contextlib
 import base64
+import contextlib
 import hashlib
 import json
-import sqlite3
 import math
+import sqlite3
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime, timezone
@@ -24,7 +24,7 @@ def utc_now() -> str:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _loads(value: str | None, default: Any = None) -> Any:
@@ -203,21 +203,47 @@ class SQLiteStore:
         raw_path = str(file.get("path", "")).replace("\\", "/")
         pure_path = PurePosixPath(raw_path)
         path = pure_path.as_posix()
-        if not raw_path or pure_path.is_absolute() or path in {".", ""} or ".." in pure_path.parts:
+        if not raw_path or "\0" in raw_path or pure_path.is_absolute() or path in {".", ""} or ".." in pure_path.parts or ":" in pure_path.parts[0]:
             raise StorageError(f"invalid snapshot path: {path!r}")
         text = file.get("text_content", file.get("content"))
-        if text is not None and not isinstance(text, str):
-            raise StorageError("text_content must be text or null")
-        binary = bool(file.get("binary", text is None))
+        explicit_binary = file.get("binary")
+        binary = bool(explicit_binary) if explicit_binary is not None else text is None
         provided_bytes = file.get("bytes", file.get("binary_content", b""))
         if file.get("binary_content_base64") is not None:
             provided_bytes = file["binary_content_base64"]
+        if file.get("raw_content_base64") is not None:
+            provided_bytes = file["raw_content_base64"]
         if isinstance(provided_bytes, str):
             try:
                 provided_bytes = base64.b64decode(provided_bytes, validate=True)
             except ValueError as exc:
                 raise StorageError("binary content must be bytes or valid base64") from exc
-        raw = text.encode("utf-8") if isinstance(text, str) else bytes(provided_bytes)
+        raw_input = bytes(provided_bytes or b"")
+        if isinstance(text, bytes):
+            raw = text
+            if explicit_binary is None:
+                try:
+                    text = raw.decode("utf-8")
+                    binary = False
+                except UnicodeDecodeError:
+                    text = None
+                    binary = True
+            else:
+                text = None if binary else raw.decode("utf-8", errors="replace")
+        elif text is not None and not isinstance(text, str):
+            raise StorageError("text_content must be text, bytes, or null")
+        elif isinstance(text, str):
+            encoded_text = text.encode("utf-8")
+            if raw_input:
+                raw = raw_input
+                if not binary and raw.decode("utf-8", errors="replace") != text:
+                    raise StorageError(f"text content does not match source bytes for {path}")
+            else:
+                raw = encoded_text
+        else:
+            raw = raw_input
+            if not raw and not any(key in file for key in ("bytes", "binary_content", "binary_content_base64", "raw_content_base64")):
+                raise StorageError(f"file bytes are required for binary or unreadable file {path}")
         digest = hashlib.sha256(raw).hexdigest()
         if file.get("sha256") and str(file["sha256"]) != digest:
             raise StorageError(f"file hash mismatch for {path}")
@@ -230,9 +256,11 @@ class SQLiteStore:
             "byte_size": byte_size,
             "sha256": digest,
             "text_content": text,
-            "binary_content": raw if binary else None,
+            # Retain the original bytes for integrity and future sandbox runs. The
+            # response layer can still omit them from the normal JSON representation.
+            "binary_content": raw,
             "binary": binary,
-            "line_count": int(file.get("line_count", text.count("\n") + (1 if text else 0) if text is not None else 0)),
+            "line_count": int(file.get("line_count", len(text.splitlines()) if text else 0)),
         }
 
     def upsert_skill(self, skill: Mapping[str, Any], files: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
@@ -243,11 +271,19 @@ class SQLiteStore:
         if source not in {"directory", "pasted", "example"}:
             raise StorageError(f"invalid source: {source}")
         records = [self._file_record(item) for item in files]
-        if not any(item["path"].lower() == "skill.md" for item in records):
+        if not any(item["path"] == "SKILL.md" for item in records):
             raise StorageError("SKILL.md is required")
         paths = [item["path"] for item in records]
         if len(paths) != len(set(paths)):
             raise StorageError("duplicate normalized snapshot path")
+        path_set = set(paths)
+        for path in paths:
+            for parent in PurePosixPath(path).parents:
+                if parent.as_posix() in path_set:
+                    raise StorageError(f"snapshot path is both a file and a directory: {parent.as_posix()!r}")
+        folded_paths = [path.casefold() for path in paths]
+        if len(folded_paths) != len(set(folded_paths)):
+            raise StorageError("snapshot paths collide case-insensitively")
         content_hash = self.compute_content_hash(records)
         if skill.get("content_sha256") and str(skill["content_sha256"]) != content_hash:
             raise StorageError("skill content hash does not match files")
@@ -270,6 +306,13 @@ class SQLiteStore:
         columns = tuple(row)
         placeholders = ",".join("?" for _ in columns)
         with self.transaction() as db:
+            existing = db.execute("SELECT enabled, content_sha256, risk_score, risk_level, last_audited_at FROM skills WHERE id = ?", (skill_id,)).fetchone()
+            if existing is not None and "enabled" not in skill:
+                row["enabled"] = int(existing["enabled"])
+            if existing is not None and existing["content_sha256"] == content_hash:
+                for key in ("risk_score", "risk_level", "last_audited_at"):
+                    if key not in skill:
+                        row[key] = existing[key]
             db.execute(f"INSERT INTO skills ({','.join(columns)}) VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET " + ",".join(f"{column}=excluded.{column}" for column in columns if column not in {"id", "created_at"}), tuple(row.values()))
             db.execute("INSERT OR IGNORE INTO skill_snapshots(skill_id,content_sha256,created_at) VALUES (?,?,?)", (skill_id, content_hash, now))
             db.executemany("INSERT INTO skill_files(skill_id,content_sha256,path,media_type,byte_size,sha256,text_content,binary_content,binary,line_count) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(skill_id,content_sha256,path) DO NOTHING", [(skill_id, content_hash, item["path"], item["media_type"], item["byte_size"], item["sha256"], item["text_content"], item["binary_content"], int(item["binary"]), item["line_count"]) for item in records])
@@ -286,7 +329,7 @@ class SQLiteStore:
         records = [SQLiteStore._file_record(item) for item in files]
         digest = hashlib.sha256()
         for item in sorted(records, key=lambda item: str(item["path"])):
-            content = item["text_content"].encode("utf-8") if item["text_content"] is not None else item["binary_content"]
+            content = item["binary_content"]
             digest.update(str(item["path"]).encode("utf-8"))
             digest.update(b"\0")
             digest.update(len(content).to_bytes(8, "big", signed=False))
@@ -306,8 +349,10 @@ class SQLiteStore:
         item.pop("skill_id", None)
         item["binary"] = bool(item["binary"])
         raw = item.pop("binary_content", None)
-        if raw is not None:
+        if raw is not None and item["binary"]:
             item["binary_content_base64"] = base64.b64encode(raw).decode("ascii")
+        elif raw is not None and item.get("text_content") is not None and raw != item["text_content"].encode("utf-8"):
+            item["raw_content_base64"] = base64.b64encode(raw).decode("ascii")
         return item
 
     def create_skill(self, skill: Mapping[str, Any], files: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
@@ -391,6 +436,9 @@ class SQLiteStore:
         if not content_hash:
             raise StorageError("report content_sha256 is required")
         now = str(report.get("created_at") or utc_now())
+        risk_score = int(report.get("risk_score", 0))
+        if not 0 <= risk_score <= 100:
+            raise StorageError("report risk_score must be between 0 and 100")
         with self.transaction() as db:
             skill = db.execute("SELECT content_sha256 FROM skills WHERE id = ?", (skill_id,)).fetchone()
             if skill is None:
@@ -398,11 +446,14 @@ class SQLiteStore:
             snapshot = db.execute("SELECT 1 FROM skill_snapshots WHERE skill_id = ? AND content_sha256 = ?", (skill_id, content_hash)).fetchone()
             if snapshot is None:
                 raise ContentMismatchError("report content hash does not match an imported skill snapshot")
+            prior = db.execute("SELECT skill_id, content_sha256 FROM audit_reports WHERE audit_id = ?", (audit_id,)).fetchone()
+            if prior is not None and (prior["skill_id"] != skill_id or prior["content_sha256"] != content_hash):
+                raise ContentMismatchError("audit identity cannot be rebound to another skill snapshot")
             payload = dict(report)
             payload["audit_id"] = audit_id
             payload["skill_id"] = skill_id
             payload["content_sha256"] = content_hash
-            db.execute("INSERT INTO audit_reports(audit_id,skill_id,content_sha256,status,risk_score,risk_level,verdict,score_version,started_at,finished_at,report_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(audit_id) DO UPDATE SET skill_id=excluded.skill_id,content_sha256=excluded.content_sha256,status=excluded.status,risk_score=excluded.risk_score,risk_level=excluded.risk_level,verdict=excluded.verdict,score_version=excluded.score_version,started_at=excluded.started_at,finished_at=excluded.finished_at,report_json=excluded.report_json", (audit_id, skill_id, content_hash, str(report.get("status", "complete")), int(report.get("risk_score", 0)), str(report.get("risk_level", "unknown")), str(report.get("verdict", "incomplete")), str(report.get("score_version", "skillguard-score-v1")), report.get("started_at"), report.get("finished_at"), _json(payload), now))
+            db.execute("INSERT INTO audit_reports(audit_id,skill_id,content_sha256,status,risk_score,risk_level,verdict,score_version,started_at,finished_at,report_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(audit_id) DO UPDATE SET status=excluded.status,risk_score=excluded.risk_score,risk_level=excluded.risk_level,verdict=excluded.verdict,score_version=excluded.score_version,started_at=excluded.started_at,finished_at=excluded.finished_at,report_json=excluded.report_json", (audit_id, skill_id, content_hash, str(report.get("status", "complete")), risk_score, str(report.get("risk_level", "unknown")), str(report.get("verdict", "incomplete")), str(report.get("score_version", "skillguard-score-v1")), report.get("started_at"), report.get("finished_at"), _json(payload), now))
             db.execute("DELETE FROM audit_findings WHERE audit_id = ?", (audit_id,))
             for finding in report.get("findings", []) or []:
                 evidence = finding.get("evidence", {})
@@ -416,9 +467,9 @@ class SQLiteStore:
                 db.execute("INSERT INTO audit_findings(audit_id,finding_id,fingerprint,rule_id,source,severity,category,title,why_it_matters,remediation,confidence,evidence_json,finding_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (audit_id, finding_id, fingerprint, str(finding.get("rule_id", "")), str(finding.get("source", "static")), str(finding.get("severity", "info")), str(finding.get("category", "")), str(finding.get("title", "")), str(finding.get("why_it_matters", "")), str(finding.get("remediation", "")), confidence, _json(evidence), finding_json))
             if str(skill[0]) == content_hash:
                 if report.get("finished_at"):
-                    db.execute("UPDATE skills SET risk_score = ?, risk_level = ?, last_audited_at = ?, updated_at = ? WHERE id = ?", (int(report.get("risk_score", 0)), str(report.get("risk_level", "unknown")), report.get("finished_at"), now, skill_id))
+                    db.execute("UPDATE skills SET risk_score = ?, risk_level = ?, last_audited_at = ?, updated_at = ? WHERE id = ?", (risk_score, str(report.get("risk_level", "unknown")), report.get("finished_at"), now, skill_id))
                 else:
-                    db.execute("UPDATE skills SET risk_score = ?, risk_level = ?, updated_at = ? WHERE id = ?", (int(report.get("risk_score", 0)), str(report.get("risk_level", "unknown")), now, skill_id))
+                    db.execute("UPDATE skills SET risk_score = ?, risk_level = ?, updated_at = ? WHERE id = ?", (risk_score, str(report.get("risk_level", "unknown")), now, skill_id))
         return self.require_report(audit_id)
 
     def get_report(self, audit_id: str) -> dict[str, Any] | None:
