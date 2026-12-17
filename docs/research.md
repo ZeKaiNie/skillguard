@@ -99,3 +99,11 @@ Design takeaway: keep each SkillGuard stage bounded and replayable, persist stag
 A separate search for `local first security dashboard react sqlite` returned [MOHAMED-EL-HADDIOUI/Vigilon](https://github.com/MOHAMED-EL-HADDIOUI/Vigilon), whose README describes a local SQLite-backed React dashboard, an explainable heuristic engine, timeline correlation, and a deliberate distinction between observation and certainty. SkillGuard already has these boundaries; the practical UI reminder is to pair every risk level with the observed evidence and an explicit limitation, while keeping locality and telemetry behavior visible.
 
 These projects are small public references and their star counts were not used as quality evidence. No private source, code, or text was copied.
+
+## 2026-12-17 fresh scanner pulse
+
+A read-only Agent Reach GitHub search for `skill security scanner` returned [cisco-ai-defense/skill-scanner](https://github.com/cisco-ai-defense/skill-scanner), [NVIDIA/SkillSpector](https://github.com/NVIDIA/SkillSpector), [snyk/agent-scan](https://github.com/snyk/agent-scan), and [skillshield-hq/skillshield](https://github.com/skillshield-hq/skillshield). I read the public READMEs only; repository popularity and push dates were treated as volatile metadata rather than quality evidence.
+
+The public material reinforces three implementation details. First, broad scanners publish resource ceilings and incomplete coverage instead of treating an interrupted or capped pass as clean; SkillGuard should keep limits and stage availability visible in both the timeline and export. Second, structured reports benefit from stable rule identifiers, source locations, remediation, and multiple output formats; this supports adding rules without changing the API report contract. Third, optional semantic analysis should remain additive to deterministic checks, with model claims accepted only when they can be matched to bounded source evidence.
+
+No new source justifies changing SkillGuard's agreed scope. The default remains offline static analysis, dynamic execution stays explicit and sandboxed, and no screening or disagreement-guided execution is introduced. No private source, code, or text was used.

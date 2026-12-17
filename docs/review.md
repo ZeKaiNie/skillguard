@@ -1,14 +1,14 @@
 # Independent review checkpoint
 
 Date: 2026-12-17. This review covers the integrated greenfield implementation on
-the codex/skillguard-greenfield-1216 branch. The reviewer did not author the
+the codex/skillguard-hardening-1217 branch. The reviewer did not author the
 audit engine, sandbox, API, or UI code.
 
 ## Evidence
 
-- .venv/bin/pytest -q: 83 passed.
+- .venv/bin/pytest -q: 91 passed.
 - .venv/bin/pytest -q tests/e2e: 4 passed.
-- .venv/bin/pytest -q tests/api: 8 passed.
+- .venv/bin/pytest -q tests/api: 10 passed.
 - npm run build in web: Vite and TypeScript build passed and refreshed the
   bundled assets under src/skillguard/web_dist/.
 - A temporary loopback smoke run exercised health, overview, examples, import,

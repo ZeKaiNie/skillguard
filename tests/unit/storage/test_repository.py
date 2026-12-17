@@ -191,6 +191,26 @@ def test_report_findings_and_ordered_events_survive_restart(tmp_path):
     assert reopened.require_skill("skill-1")["risk_score"] == 25
 
 
+def test_pending_reports_and_events_are_discoverable_after_restart(tmp_path):
+    db_path = tmp_path / "pending.sqlite3"
+    store = SQLiteStore(db_path)
+    skill = create(store)
+    queued = store.save_report(report(skill, audit_id="audit-queued", status="queued"))
+    running = store.save_report(report(skill, audit_id="audit-running", status="running"))
+    store.append_event("audit-running", "stage_started", {"stage": "parse"}, event_id="event-restart")
+
+    reopened = SQLiteStore(db_path)
+    pending = {item["audit_id"]: item for item in reopened.list_pending_reports()}
+    assert set(pending) == {"audit-queued", "audit-running"}
+    assert pending["audit-queued"] == queued
+    assert reopened.list_events("audit-running")[0]["event_id"] == "event-restart"
+
+    completed = dict(running)
+    completed.update(status="partial", finished_at="2026-12-17T17:00:00Z")
+    reopened.save_report(completed)
+    assert {item["audit_id"] for item in reopened.list_pending_reports()} == {"audit-queued"}
+
+
 def test_stale_report_is_rejected_and_failed_upsert_leaves_previous_snapshot_intact():
     store = SQLiteStore(":memory:")
     original = create(store)

@@ -126,6 +126,25 @@ def test_report_binds_hash_coverage_stages_and_json_shape():
     assert value["stages"][0]["id"] == "parse"
     assert value["coverage"]["files_total"] == 1
 
+
+def test_report_normalizes_api_stage_timestamps_before_serializing():
+    parsed = parse_skill({"SKILL.md": SAFE})
+    report = build_report(
+        audit_id="audit-time", skill_id="skill-time", parsed=parsed, findings=[],
+        stages=[{"id": "parse", "status": "complete",
+                 "started_at": "2026-12-17T12:00:00Z",
+                 "finished_at": "2026-12-17T12:00:01+00:00",
+                 "duration_ms": "1000"}],
+    )
+    stage = report.to_dict()["stages"][0]
+    assert stage["started_at"] == "2026-12-17T12:00:00+00:00"
+    assert stage["finished_at"] == "2026-12-17T12:00:01+00:00"
+    assert stage["duration_ms"] == 1000
+
+    with pytest.raises(ValueError, match="ISO-8601"):
+        build_report(audit_id="bad-time", skill_id="skill-time", parsed=parsed, findings=[],
+                     stages=[{"id": "parse", "started_at": "tomorrow"}])
+
 @pytest.mark.parametrize(
     ("source", "category", "line"),
     [
