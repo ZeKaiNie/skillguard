@@ -13,6 +13,18 @@ _POINTS = {"critical": 40, "high": 25, "medium": 12, "low": 5, "info": 1}
 _SEVERITY_ORDER = {name: index for index, name in enumerate(("info", "low", "medium", "high", "critical"))}
 
 
+def _stage_datetime(value: Any) -> datetime | None:
+    """Normalize API-shaped ISO timestamps before constructing a Stage."""
+    if value is None or isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("stage timestamps must be ISO-8601 values") from exc
+    raise TypeError("stage timestamps must be datetime, ISO-8601 string, or null")
+
+
 @dataclass(frozen=True)
 class ScoreResult:
     score: int
@@ -128,8 +140,10 @@ def build_report(
         else:
             stage_rows.append(Stage(
                 id=str(stage["id"]), status=str(stage.get("status", "pending")),
-                started_at=stage.get("started_at"), finished_at=stage.get("finished_at"),
-                duration_ms=stage.get("duration_ms"), detail=str(stage.get("detail", "")),
+                started_at=_stage_datetime(stage.get("started_at")),
+                finished_at=_stage_datetime(stage.get("finished_at")),
+                duration_ms=(int(stage["duration_ms"]) if stage.get("duration_ms") is not None else None),
+                detail=str(stage.get("detail", "")),
             ))
     final_status = AuditStatus(status) if status is not None else (AuditStatus.PARTIAL if score.incomplete else AuditStatus.COMPLETE)
     if score.incomplete and final_status in {AuditStatus.COMPLETE, AuditStatus.RUNNING}:
