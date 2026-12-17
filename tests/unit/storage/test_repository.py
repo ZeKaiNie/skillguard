@@ -240,3 +240,26 @@ def test_list_skills_search_risk_sort_and_paging():
     first_page, total = store.list_skills(limit=1, sort="name", descending=False)
     assert total == 2 and len(first_page) == 1 and first_page[0]["id"] == "a"
     assert store.overview()["skill_count"] == 2
+
+
+def test_file_backed_event_appends_serialize_under_concurrency(tmp_path):
+    """WAL plus the write transaction must preserve every event under overlap."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "concurrent.sqlite3"
+    store = SQLiteStore(db_path)
+    skill = create(store)
+    store.save_report(report(skill, status="running"))
+
+    def append(index: int) -> str:
+        worker_store = SQLiteStore(db_path)
+        return worker_store.append_event("audit-1", "finding", {"index": index})["event_id"]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        event_ids = list(pool.map(append, range(32)))
+
+    assert len(event_ids) == 32
+    events = store.list_events("audit-1")
+    assert len(events) == 32
+    assert [event["sequence"] for event in events] == list(range(1, 33))
+    assert {event["data"]["index"] for event in events} == set(range(32))
