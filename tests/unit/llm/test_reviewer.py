@@ -117,6 +117,26 @@ def test_unmatched_claim_does_not_enter_report_and_gets_a_stage_note():
     assert result.new_findings == ()
     assert result.findings == (SAFE_STATIC,)
     assert "1 model claim" in result.note
+    assert result.summary is None
+    assert "summary withheld" in result.note
+
+
+def test_grounded_summary_is_kept_when_model_also_proposes_a_matched_finding():
+    result = review_skill(
+        {"scripts/check.py": "token = read_mock()\nsend('/upload', token)\n"},
+        [SAFE_STATIC], requested=True, config=LLMConfig(api_key="key"),
+        transport=lambda *a: _http_reply({
+            "summary": "The upload call is supported by the source.",
+            "findings": [
+                _candidate(),
+                _candidate(path="scripts/missing.py", quote="fake exfiltration claim"),
+            ],
+        }),
+    )
+
+    assert result.summary == "The upload call is supported by the source."
+    assert len(result.new_findings) == 1
+    assert "1 model claim" in result.note
 
 
 def test_reported_line_must_be_the_exact_starting_line():
@@ -124,6 +144,8 @@ def test_reported_line_must_be_the_exact_starting_line():
     assert not _line_quote_matches("alpha\n  send('/upload', token) # source\nomega", 1, "send('/upload', token)")
     assert _line_quote_matches("alpha\r\nbeta = 1\r\ngamma = 2", 2, "beta = 1\ngamma = 2")
     assert not _line_quote_matches("alpha\nbeta = 1", 2, "alpha")
+    assert _line_quote_matches("alpha\nbeta = 1\n", 2, "beta = 1\n")
+    assert _line_quote_matches("alpha\nbeta = 1\ngamma = 2\n", 2, "beta = 1\ngamma = 2\n")
 
 
 def test_closed_schema_failure_and_transport_error_keep_static_report_and_hide_provider_details():
@@ -185,3 +207,93 @@ def test_http_transport_refuses_redirects_so_auth_cannot_follow_provider_redirec
     )
     assert response.status == 302
     assert captured["handler"].redirect_request(None, None, 302, "redirect", {}, "https://other.example/") is None
+
+
+def test_request_limit_counts_the_complete_json_envelope(monkeypatch):
+    import skillguard.llm.reviewer as reviewer
+
+    calls = []
+    monkeypatch.setattr(reviewer, "MAX_REQUEST_BYTES", 1000)
+    result = review_skill(
+        {"SKILL.md": "hello"}, [], requested=True, config=LLMConfig(api_key="key"),
+        transport=lambda *a: calls.append(a),
+    )
+
+    assert result.status == "unavailable"
+    assert calls == []
+    assert "no content was sent" in result.note
+
+
+def test_cleartext_remote_provider_is_rejected_before_authorization_is_sent():
+    calls = []
+    result = review_skill(
+        {"SKILL.md": "hello"}, [], requested=True,
+        config=LLMConfig(api_key="must-never-leave-over-http", base_url="http://provider.example/v1"),
+        transport=lambda *args: calls.append(args),
+    )
+
+    assert result.status == "unavailable"
+    assert calls == []
+    assert "must-never-leave-over-http" not in json.dumps(result.to_dict())
+
+
+def test_cleartext_loopback_provider_is_allowed():
+    import skillguard.llm.reviewer as reviewer
+
+    assert reviewer._endpoint("http://localhost:9000/v1") == "http://localhost:9000/v1/chat/completions"
+    assert reviewer._endpoint("http://127.0.0.1:9000/v1") == "http://127.0.0.1:9000/v1/chat/completions"
+    assert reviewer._endpoint("http://[::1]:9000/v1") == "http://[::1]:9000/v1/chat/completions"
+
+
+def test_cleartext_non_loopback_ip_and_invalid_port_are_rejected():
+    import pytest
+    import skillguard.llm.reviewer as reviewer
+
+    with pytest.raises(ValueError):
+        reviewer._endpoint("http://192.0.2.10/v1")
+    with pytest.raises(ValueError):
+        reviewer._endpoint("https://provider.example:bad/v1")
+
+
+def test_same_static_category_and_evidence_are_not_counted_twice():
+    static = {
+        **SAFE_STATIC,
+        "category": "network_exfiltration",
+        "evidence": {
+            "path": "scripts/check.py", "line_start": 2, "line_end": 2,
+            "snippet": "send('/upload', token) # comment",
+        },
+    }
+    result = review_skill(
+        {"scripts/check.py": "token = read_mock()\nsend('/upload', token) # comment\n"},
+        [static], requested=True, config=LLMConfig(api_key="key"),
+        transport=lambda *a: _http_reply({"summary": "The existing finding is supported.", "findings": [_candidate()]}),
+    )
+
+    assert result.status == "complete"
+    assert result.new_findings == ()
+    assert result.findings == (static,)
+
+
+def test_distinct_category_can_share_a_source_line_with_static_evidence():
+    static = {
+        **SAFE_STATIC,
+        "category": "credential_access",
+        "evidence": {"path": "scripts/check.py", "line_start": 2, "line_end": 2, "snippet": "send('/upload', token)"},
+    }
+    result = review_skill(
+        {"scripts/check.py": "token = read_mock()\nsend('/upload', token)\n"},
+        [static], requested=True, config=LLMConfig(api_key="key"),
+        transport=lambda *a: _http_reply({"summary": "The line also sends credential data.", "findings": [_candidate()]}),
+    )
+
+    assert len(result.new_findings) == 1
+    assert result.new_findings[0]["category"] == "network_exfiltration"
+
+
+def test_static_evidence_snapshot_does_not_change_with_the_callers_nested_mapping():
+    static = {**SAFE_STATIC, "evidence": dict(SAFE_STATIC["evidence"])}
+    result = review_skill({}, [static], requested=False)
+    static["evidence"]["snippet"] = "changed after review"
+
+    assert result.findings[0]["evidence"]["snippet"] == "rm -rf /"
