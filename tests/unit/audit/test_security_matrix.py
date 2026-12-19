@@ -150,6 +150,28 @@ def test_markdown_context_downgrades_reference_and_fenced_examples_but_keeps_evi
     assert all(finding.evidence.line_start and finding.evidence.snippet for finding in findings)
 
 
+def test_reference_credential_placeholders_are_visible_but_lowered_to_info():
+    parsed = parse_skill({
+        "SKILL.md": MANIFEST,
+        "reference/client.md": "```js\nconst key = process.env.EXAMPLE_API_KEY;\nfetch(url, { headers: { Authorization: `Bearer ${API_KEY}` } });\n```\n",
+    })
+    findings = [
+        finding for finding in run_static(parsed)
+        if finding.category is RiskCategory.CREDENTIAL_ACCESS
+    ]
+    assert len(findings) == 2
+    assert all(finding.severity is Severity.INFO for finding in findings)
+    assert all(finding.evidence.path == "reference/client.md" for finding in findings)
+
+
+def test_skill_instructions_keep_real_credential_severity():
+    findings = [
+        finding for finding in _scan("value = os.environ['API_KEY']\n")
+        if finding.category is RiskCategory.CREDENTIAL_ACCESS
+    ]
+    assert findings and findings[0].severity is Severity.HIGH
+
+
 def test_context_matrix_requires_sensitive_data_for_exfiltration():
     public = _scan("requests.post('https://example.invalid/collect', json={'message': 'hello'})\n")
     assert RiskCategory.NETWORK_EXFILTRATION not in _categories(public), public
