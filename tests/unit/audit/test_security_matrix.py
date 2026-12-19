@@ -244,6 +244,26 @@ def test_score_matrix_caps_each_rule_and_allocates_capped_points_by_severity():
     assert sum(result.points_by_severity.values()) == result.score
 
 
+def test_score_matrix_uses_remaining_cap_for_repeated_high_findings():
+    result = score_findings(
+        [
+            _finding(1, Severity.HIGH, rule_id="SG-MATRIX-REPEATED-HIGH"),
+            _finding(2, Severity.HIGH, rule_id="SG-MATRIX-REPEATED-HIGH"),
+        ],
+        Coverage(1, 1),
+    )
+    assert result.score == 40
+    assert dict(result.points_by_severity)["high"] == 40
+
+
+def test_builtin_risky_examples_remain_critical_after_rule_caps():
+    for name in ("prompt-override-demo", "credential-egress-demo"):
+        parsed = parse_skill(get_example(name)["files"])
+        result = score_findings(run_static(parsed), parsed.coverage)
+        assert result.score >= 70, (name, result.to_dict())
+        assert result.level is RiskLevel.CRITICAL
+
+
 def test_score_matrix_preserves_findings_when_coverage_is_incomplete():
     result = score_findings([_finding(1, Severity.HIGH)], Coverage(2, 1, 1))
     assert result.score == 25
