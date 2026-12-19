@@ -276,7 +276,7 @@ def test_startup_marks_interrupted_report_partial(tmp_path: Path) -> None:
             "schema_version": "1", "audit_id": audit_id, "skill_id": skill["id"],
             "content_sha256": skill["content_sha256"], "started_at": "2026-12-17T00:00:00Z",
             "finished_at": None, "status": "running", "risk_score": 0, "risk_level": "unknown",
-            "score_version": "skillguard-score-v1", "verdict": "incomplete",
+            "score_version": "skillguard-score-v2", "verdict": "incomplete",
             "coverage": {"files_total": 0, "text_files_scanned": 0, "binary_files_unscanned": 0, "truncated": False},
             "stages": [{"id": "parse", "status": "running"}], "findings": [],
             "summary": "Audit running.",
