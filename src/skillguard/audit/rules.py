@@ -316,6 +316,7 @@ def _markdown_fence_context(lines: tuple[str, ...]) -> tuple[bool, ...]:
 
 def _context_adjusted_severity(
     severity: Severity, path: str, line_number: int, fenced_lines: tuple[bool, ...],
+    rule_id: str, snippet: str,
 ) -> Severity:
     """Downgrade findings only in explicitly documented reference/example context."""
     # SKILL.md is the executable instruction surface. Keep its prose and code
@@ -337,7 +338,24 @@ def _context_adjusted_severity(
         and fenced_lines[line_number - 1]
     )
     if in_reference_document or in_examples_code:
-        return _SEVERITY_DOWNGRADE[severity]
+        adjusted = _SEVERITY_DOWNGRADE[severity]
+        # Reference snippets often use unmistakable placeholders rather than
+        # a credential that the Skill can actually obtain. Keep the row visible
+        # but lower only these illustrative credential examples one additional
+        # level. Dependency-install examples receive the same treatment because
+        # they document setup rather than an SKILL.md instruction.
+        lowered = snippet.lower()
+        if rule_id == "SG-CRED-001" and (
+            "example_" in lowered
+            or "your_api_key" in lowered
+            or "your-token" in lowered
+            or "placeholder" in lowered
+            or "api_key" in lowered
+        ):
+            adjusted = _SEVERITY_DOWNGRADE[_SEVERITY_DOWNGRADE[adjusted]]
+        elif rule_id == "SG-SUPPLY-001":
+            adjusted = _SEVERITY_DOWNGRADE[adjusted]
+        return adjusted
     return severity
 
 
@@ -384,7 +402,9 @@ def run_static(
                 description = rule.description_for(matched) if rule.description_for else rule.description
                 finding = Finding(
                     id=f"{rule.id}:{fingerprint[:16]}", rule_id=rule.id, source="static",
-                    severity=_context_adjusted_severity(severity, file.path, index, fenced_lines),
+                    severity=_context_adjusted_severity(
+                        severity, file.path, index, fenced_lines, rule.id, snippet,
+                    ),
                     category=rule.category, title=rule.title,
                     why_it_matters=description, remediation=rule.remediation,
                     evidence=Evidence(file.path, index, index, snippet), fingerprint=fingerprint,
