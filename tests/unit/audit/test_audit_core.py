@@ -109,7 +109,7 @@ def test_deterministic_score_deduplicates_and_incomplete_zero_is_unknown():
     assert findings
     duplicate = findings[0]
     result = score_findings([duplicate, duplicate], Coverage(1, 1))
-    expected = min(100, {"critical": 40, "high": 25, "medium": 12, "low": 5, "info": 1}[duplicate.severity.value])
+    expected = min(100, {"critical": 40, "high": 30, "medium": 12, "low": 5, "info": 1}[duplicate.severity.value])
     assert result.score == expected and result.unique_findings == 1
     assert result == score_findings([duplicate, duplicate], Coverage(1, 1))
     assert score_findings([], Coverage(2, 1, 1)).level is RiskLevel.UNKNOWN
