@@ -22,8 +22,8 @@ audit engine, sandbox, API, or UI code.
 The API persists imported snapshots and report events in SQLite, validates
 directory paths without following symlinks, and binds reports to the audited
 content hash. Static analysis runs for every audit. Dynamic execution is opt-in,
-requires the current consent version, and remains Docker-only with no host
-fallback; unavailable Docker is represented as an incomplete stage. Optional LLM
+requires the current consent version, and selects Docker or Linux bubblewrap with no host
+fallback; unavailable isolation is represented as an incomplete stage. Optional LLM
 review keeps credentials server-side, degrades cleanly without a key, and adds a
 finding only when its quote, path, and line match the frozen snapshot. Matched
 LLM findings share the report findings list and deterministic score.
