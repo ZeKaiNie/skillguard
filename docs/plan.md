@@ -98,7 +98,7 @@ No known findings means enabled checks reported no problem in the scanned conten
 
 ## Deterministic score and verdict
 
-For each unique validated finding fingerprint, points are critical 40, high 25, medium 12, low 5, info 1. Findings are grouped by rule after fingerprint deduplication; each rule contributes at most 40 points, while all evidence remains in the report. The final sum is clamped at 100. The algorithm uses no probability or current-time input. Thresholds are score 0 clear, 1–19 low, 20–39 moderate, 40–69 high, 70–100 critical. If parsing or static coverage is incomplete and no stronger finding exists, level is unknown and verdict is incomplete; existing findings remain scored. Same bytes and rule registry yield the same score. Version: skillguard-score-v2.
+For each unique validated finding fingerprint, points are critical 40, high 30, medium 12, low 5, info 1. Findings are grouped by rule after fingerprint deduplication; each rule contributes at most 40 points, while all evidence remains in the report. The final sum is clamped at 100. The algorithm uses no probability or current-time input. Thresholds are score 0 clear, 1–19 low, 20–39 moderate, 40–69 high, 70–100 critical. If parsing or static coverage is incomplete and no stronger finding exists, level is unknown and verdict is incomplete; existing findings remain scored. Same bytes and rule registry yield the same score. Version: skillguard-score-v2.
 
 ## Rule engine
 
