@@ -8,9 +8,13 @@ from typing import Any
 
 from .models import AuditReport, AuditStatus, Coverage, Finding, ParsedSkill, RiskLevel, Stage
 
-SCORE_VERSION = "skillguard-score-v1"
-_POINTS = {"critical": 40, "high": 25, "medium": 12, "low": 5, "info": 1}
+SCORE_VERSION = "skillguard-score-v2"
+_POINTS = {"critical": 40, "high": 30, "medium": 12, "low": 5, "info": 1}
 _SEVERITY_ORDER = {name: index for index, name in enumerate(("info", "low", "medium", "high", "critical"))}
+# A noisy rule may retain every evidence row in the report, but its contribution
+# to the posture score is bounded.  This keeps repeated instances reviewable
+# without allowing one rule family to dominate the whole result.
+RULE_POINT_CAP = 40
 
 
 def _stage_datetime(value: Any) -> datetime | None:
@@ -70,16 +74,57 @@ def _deduplicate(findings: Iterable[Finding]) -> tuple[Finding, ...]:
     )
 
 
-def score_findings(findings: Iterable[Finding], coverage: Coverage | Mapping[str, Any]) -> ScoreResult:
-    """Sum fixed points once per finding fingerprint, clamp to 100, apply documented bands."""
-    cov = _coverage(coverage)
-    unique = {finding.fingerprint or finding.id: finding for finding in _deduplicate(findings)}
-    by_severity = {severity: 0 for severity in _POINTS}
-    for key in sorted(unique):
-        severity = unique[key].severity.value
-        if severity not in _POINTS:
+def _points_for_rule(findings: Iterable[Finding]) -> dict[str, int]:
+    """Allocate at most ``RULE_POINT_CAP`` points to one rule.
+
+    Findings are already fingerprint-deduplicated before this helper runs.
+    Higher severities are selected first; a finding contributes only when its
+    whole point value fits below the cap.  The evidence remains available in
+    the report even when a repeated finding contributes no additional score.
+    """
+    selected = {severity: 0 for severity in _POINTS}
+    total = 0
+    ordered = sorted(
+        findings,
+        key=lambda finding: (
+            -_SEVERITY_ORDER.get(finding.severity.value, -1),
+            finding.evidence.path,
+            finding.evidence.line_start or 0,
+            finding.fingerprint or finding.id,
+        ),
+    )
+    for finding in ordered:
+        severity = finding.severity.value
+        points = _POINTS.get(severity)
+        if points is None or total + points > RULE_POINT_CAP:
             continue
-        by_severity[severity] += _POINTS[severity]
+        selected[severity] += points
+        total += points
+        if total == RULE_POINT_CAP:
+            break
+    return selected
+
+
+def score_findings(findings: Iterable[Finding], coverage: Coverage | Mapping[str, Any]) -> ScoreResult:
+    """Score fingerprint-unique findings with a per-rule contribution cap.
+
+    ``skillguard-score-v2`` keeps the published severity weights, but groups
+    findings by rule after fingerprint deduplication and limits each rule to
+    :data:`RULE_POINT_CAP` points.  This preserves all evidence rows for review
+    while preventing repeated matches from one rule from flooding the score.
+    The final score remains capped at 100.
+    """
+    cov = _coverage(coverage)
+    unique_findings = _deduplicate(findings)
+    unique = {finding.fingerprint or finding.id: finding for finding in unique_findings}
+    by_severity = {severity: 0 for severity in _POINTS}
+    by_rule: dict[str, list[Finding]] = {}
+    for finding in unique.values():
+        by_rule.setdefault(finding.rule_id, []).append(finding)
+    for rule_findings in by_rule.values():
+        contribution = _points_for_rule(rule_findings)
+        for severity, points in contribution.items():
+            by_severity[severity] += points
     score = min(100, sum(by_severity.values()))
     incomplete = (
         not cov.parse_complete

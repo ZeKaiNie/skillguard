@@ -12,6 +12,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import platform
 import shutil
 import stat
 import time
@@ -24,7 +25,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 
 from skillguard import fixtures
-from skillguard.audit import Evidence, Finding, ParseError, RiskCategory, Severity, SkillFile, parse_skill, run_static, score_findings
+from skillguard.audit import Evidence, Finding, ParseError, RiskCategory, SCORE_VERSION, Severity, SkillFile, parse_skill, run_static, score_findings
 from skillguard.llm import LLMConfig, review_skill
 from skillguard.sandbox import CONSENT_VERSION, run_dynamic
 from skillguard.storage import NotFoundError, SQLiteStore, StorageError
@@ -32,6 +33,22 @@ from skillguard.storage import NotFoundError, SQLiteStore, StorageError
 MAX_FILES = 500
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_BYTES = 10 * 1024 * 1024
+
+
+def _dynamic_backend() -> str | None:
+    """Return the locally available dynamic runner backend.
+
+    The API exposes executable availability only; the runner still performs its
+    own daemon/image or namespace preflight before executing a snapshot. Docker
+    takes precedence for parity with the production container path, while Linux
+    hosts without Docker can advertise bubblewrap when both bwrap and strace are
+    installed.
+    """
+    if shutil.which(os.environ.get("SKILLGUARD_DOCKER", "docker")):
+        return "docker"
+    if platform.system() == "Linux" and shutil.which(os.environ.get("SKILLGUARD_BWRAP", "bwrap")) and shutil.which("strace"):
+        return "bubblewrap"
+    return None
 
 
 def _now() -> str:
@@ -436,7 +453,7 @@ def create_api(store: SQLiteStore | None = None, *, version: str = "0.1.0", fixt
         if dynamic and not (body.get("dynamic_consent") is True and body.get("consent_version") == CONSENT_VERSION):
             _raise(422, "dynamic_consent_required", "Explicit current-version consent is required for dynamic audit.")
         audit_id = str(uuid.uuid4()); now = _now()
-        report = {"schema_version": "1", "audit_id": audit_id, "skill_id": skill_id, "content_sha256": skill["content_sha256"], "started_at": None, "finished_at": None, "status": "queued", "risk_score": 0, "risk_level": "unknown", "score_version": "skillguard-score-v1", "verdict": "incomplete", "coverage": {"files_total": 0, "text_files_scanned": 0, "binary_files_unscanned": 0, "truncated": False}, "stages": [], "findings": [], "summary": "Audit queued.", "dynamic": {"requested": dynamic, "consented": dynamic, "executed": False, "events": [], "collector_status": "not_requested"}, "llm": {"requested": bool(body.get("llm_enabled", False)), "status": "not_requested", "model": None, "summary": None}, "created_at": now}
+        report = {"schema_version": "1", "audit_id": audit_id, "skill_id": skill_id, "content_sha256": skill["content_sha256"], "started_at": None, "finished_at": None, "status": "queued", "risk_score": 0, "risk_level": "unknown", "score_version": SCORE_VERSION, "verdict": "incomplete", "coverage": {"files_total": 0, "text_files_scanned": 0, "binary_files_unscanned": 0, "truncated": False}, "stages": [], "findings": [], "summary": "Audit queued.", "dynamic": {"requested": dynamic, "consented": dynamic, "executed": False, "events": [], "collector_status": "not_requested"}, "llm": {"requested": bool(body.get("llm_enabled", False)), "status": "not_requested", "model": None, "summary": None}, "created_at": now}
         store.save_report(report); store.append_event(audit_id, "stage_started", {"stage_id": "parse"})
         task = asyncio.create_task(worker(audit_id, {"skill_id": skill_id, "dynamic_enabled": dynamic, "dynamic_consent": dynamic, "consent_version": body.get("consent_version"), "llm_enabled": bool(body.get("llm_enabled", False))}))
         app.state.tasks[audit_id] = task
@@ -499,8 +516,9 @@ def create_api(store: SQLiteStore | None = None, *, version: str = "0.1.0", fixt
     @app.get("/api/v1/config/audit")
     async def config() -> dict[str, Any]:
         llm = LLMConfig.from_env()
-        docker = bool(shutil.which(os.environ.get("SKILLGUARD_DOCKER", "docker")))
-        return {"llm_configured": llm.configured, "model": llm.model, "dynamic_available": docker, "consent_version": CONSENT_VERSION, "llm": llm.public_status(), "dynamic": {"available": docker, "consent_version": CONSENT_VERSION}}
+        backend = _dynamic_backend()
+        available = backend is not None
+        return {"llm_configured": llm.configured, "model": llm.model, "dynamic_available": available, "consent_version": CONSENT_VERSION, "llm": llm.public_status(), "dynamic": {"available": available, "backend": backend, "consent_version": CONSENT_VERSION}}
 
     return app
 

@@ -32,7 +32,7 @@ def report(skill, *, audit_id="audit-1", status="complete"):
         "risk_score": 25,
         "risk_level": "high",
         "verdict": "high_risk",
-        "score_version": "skillguard-score-v1",
+        "score_version": "skillguard-score-v2",
         "findings": [
             {
                 "id": "SG-001:abc",

@@ -165,6 +165,44 @@ def test_configuration_never_returns_provider_credentials(tmp_path: Path, monkey
     asyncio.run(run())
 
 
+def test_configuration_reports_bubblewrap_when_docker_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SKILLGUARD_DOCKER", raising=False)
+    monkeypatch.delenv("SKILLGUARD_BWRAP", raising=False)
+    monkeypatch.setattr(http_api.platform, "system", lambda: "Linux")
+
+    def which(binary: str) -> str | None:
+        return {"docker": None, "bwrap": "/usr/bin/bwrap", "strace": "/usr/bin/strace"}.get(binary)
+
+    monkeypatch.setattr(http_api.shutil, "which", which)
+
+    async def run() -> None:
+        async with _client(tmp_path) as client:
+            response = await client.get("/api/v1/config/audit")
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["dynamic_available"] is True
+            assert payload["dynamic"]["available"] is True
+            assert payload["dynamic"]["backend"] == "bubblewrap"
+
+    asyncio.run(run())
+
+
+def test_configuration_reports_unavailable_without_supported_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SKILLGUARD_DOCKER", raising=False)
+    monkeypatch.delenv("SKILLGUARD_BWRAP", raising=False)
+    monkeypatch.setattr(http_api.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(http_api.shutil, "which", lambda _binary: None)
+
+    async def run() -> None:
+        async with _client(tmp_path) as client:
+            payload = (await client.get("/api/v1/config/audit")).json()
+            assert payload["dynamic_available"] is False
+            assert payload["dynamic"]["available"] is False
+            assert payload["dynamic"]["backend"] is None
+
+    asyncio.run(run())
+
+
 def test_consented_dynamic_adapter_observations_join_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     event = TraceEvent(0, 3, "network_attempt", target="example.invalid", source_path="SKILL.md", source_line=5)
     result = DynamicResult(
@@ -238,7 +276,7 @@ def test_startup_marks_interrupted_report_partial(tmp_path: Path) -> None:
             "schema_version": "1", "audit_id": audit_id, "skill_id": skill["id"],
             "content_sha256": skill["content_sha256"], "started_at": "2026-12-17T00:00:00Z",
             "finished_at": None, "status": "running", "risk_score": 0, "risk_level": "unknown",
-            "score_version": "skillguard-score-v1", "verdict": "incomplete",
+            "score_version": "skillguard-score-v2", "verdict": "incomplete",
             "coverage": {"files_total": 0, "text_files_scanned": 0, "binary_files_unscanned": 0, "truncated": False},
             "stages": [{"id": "parse", "status": "running"}], "findings": [],
             "summary": "Audit running.",

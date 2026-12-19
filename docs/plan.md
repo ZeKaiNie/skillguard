@@ -6,7 +6,7 @@ Status: architecture contract started 2026-12-16. Commit d955d9d cleared the old
 
 SkillGuard is a local-first web workbench for managing Agent Skills and inspecting reproducible security audits. Static review is the default and never executes package code. The core experience moves from a library overview to import, live staged audit, evidence-backed report, export, and an enable/disable action. Import sources are a local directory, pasted SKILL.md, and labeled built-in examples. SQLite stores skills, snapshots, status, reports, and ordered audit events across restarts.
 
-Untrusted input includes skill text, archive paths, scripts, and model output. Validate path containment, reject traversal, escaping symlinks, special files, invalid SKILL.md frontmatter, and over-limit packages. Bind to loopback by default. Static scanning operates on immutable imported file snapshots. Optional dynamic execution requires an explicit option and a second confirmation; it runs only in an isolated Docker container, with no host-process fallback. Optional LLM review sends content only when explicitly requested and configured. Secrets come from server environment variables and never enter source, logs, reports, command-line arguments, or browser storage.
+Untrusted input includes skill text, archive paths, scripts, and model output. Validate path containment, reject traversal, escaping symlinks, special files, invalid SKILL.md frontmatter, and over-limit packages. Bind to loopback by default. Static scanning operates on immutable imported file snapshots. Optional dynamic execution requires an explicit option and a second confirmation; it runs in an isolated Docker container or, on Linux when Docker is unavailable, bubblewrap with no host-process fallback. Optional LLM review sends content only when explicitly requested and configured. Secrets come from server environment variables and never enter source, logs, reports, command-line arguments, or browser storage.
 
 ## Technology decision
 
@@ -83,7 +83,7 @@ Audit report:
   "content_sha256": "hex", "started_at": "timestamp", "finished_at": "timestamp",
   "status": "queued|running|complete|partial|failed",
   "risk_score": 0, "risk_level": "clear|low|moderate|high|critical|unknown",
-  "score_version": "skillguard-score-v1",
+  "score_version": "skillguard-score-v2",
   "verdict": "no_known_findings|review_recommended|high_risk|critical_risk|incomplete",
   "coverage": {"files_total": 1, "text_files_scanned": 1, "binary_files_unscanned": 0, "truncated": false},
   "stages": [{"id": "parse", "status": "pending|running|complete|skipped|failed", "started_at": null, "finished_at": null, "duration_ms": null, "detail": "string"}],
@@ -98,7 +98,7 @@ No known findings means enabled checks reported no problem in the scanned conten
 
 ## Deterministic score and verdict
 
-For each unique validated finding fingerprint, points are critical 40, high 25, medium 12, low 5, info 1. Sort fingerprints lexicographically, sum points, clamp at 100. The algorithm uses no probability or current-time input. Thresholds are score 0 clear, 1–19 low, 20–39 moderate, 40–69 high, 70–100 critical. If parsing or static coverage is incomplete and no stronger finding exists, level is unknown and verdict is incomplete; existing findings remain scored. Same bytes and rule registry yield the same score. Version: skillguard-score-v1.
+For each unique validated finding fingerprint, points are critical 40, high 30, medium 12, low 5, info 1. Findings are grouped by rule after fingerprint deduplication; each rule contributes at most 40 points, while all evidence remains in the report. The final sum is clamped at 100. The algorithm uses no probability or current-time input. Thresholds are score 0 clear, 1–19 low, 20–39 moderate, 40–69 high, 70–100 critical. If parsing or static coverage is incomplete and no stronger finding exists, level is unknown and verdict is incomplete; existing findings remain scored. Same bytes and rule registry yield the same score. Version: skillguard-score-v2.
 
 ## Rule engine
 
@@ -147,7 +147,7 @@ Persist each stage and finding before emitting its event. Event types: stage_sta
 
 Dynamic is off in the UI and API by default. The UI presents a dedicated risk warning and second confirmation. The server requires dynamic_enabled, dynamic_consent, and current consent_version. The runner receives the frozen file snapshot and hash, never a mutable source path. It supports independent execution of Python, shell, and JavaScript scripts; scripts run with no arguments, no package-manager invocation, and no dependency installation. Unsupported runnable formats are reported as skipped.
 
-Use one disposable Docker container per supported script, local pinned runner image, non-root user, read-only root and source mount, no network namespace, all capabilities dropped, no-new-privileges, CPU 1, memory 256 MiB, pids 32, 8 MiB file-size cap, 15-second per-script timeout, 60-second total budget, bounded stdout/stderr and trace size. Missing Docker/image/tracer returns unavailable and runs nothing on the host. Hash source before and after; always clean temporary data and verify container removal. Cleanup failure marks the stage failed and report incomplete. The trace distinguishes processes, file reads/writes, network attempts, exit status, and collector state; disabled-network attempts are not described as successful exfiltration. Surface collector scope, truncation, and unsupported files.
+Use one disposable Docker container per supported script when Docker is available, with a local pinned runner image, non-root user, read-only root and source mount, no network namespace, all capabilities dropped, no-new-privileges, CPU 1, memory 256 MiB, pids 32, 8 MiB file-size cap, 15-second per-script timeout, 60-second total budget, bounded stdout/stderr and trace size. On Linux without Docker, use bubblewrap with --unshare-all, a read-only Skill mount, an empty host /etc, no network, strace collection, and equivalent timeout/resource bounds; /proc mounting is optional. Missing prerequisites return unavailable and run nothing on the host. Hash source before and after; always clean temporary data and verify container removal. Cleanup failure marks the stage failed and report incomplete. The trace distinguishes processes, file reads/writes, network attempts, exit status, and collector state; disabled-network attempts are not described as successful exfiltration. Surface collector scope, truncation, and unsupported files.
 
 Trace item: {sequence,at_ms,kind,path?,target?,command?,exit_code?,source_path?,source_line?,result?,observed_in_sandbox,evidence_truncated?}. Dynamic events augment the common findings report with their evidence source; they are not a disconnected verdict box.
 

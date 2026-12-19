@@ -78,6 +78,6 @@ def test_http_worker_merges_llm_findings_and_recomputes_score(
     assert report["status"] == "complete", report
     assert report["llm"]["status"] == "complete"
     assert matched and matched[0]["evidence"]["path"] == "SKILL.md"
-    assert report["risk_score"] == 25
+    assert report["risk_score"] == 30
     assert report["risk_level"] == "moderate"
     assert report["verdict"] == "review_recommended"

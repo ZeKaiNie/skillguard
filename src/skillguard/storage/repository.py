@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from skillguard.audit.scoring import SCORE_VERSION
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -88,7 +90,7 @@ CREATE TABLE IF NOT EXISTS audit_reports (
     risk_score INTEGER NOT NULL DEFAULT 0,
     risk_level TEXT NOT NULL DEFAULT 'unknown',
     verdict TEXT NOT NULL DEFAULT 'incomplete',
-    score_version TEXT NOT NULL DEFAULT 'skillguard-score-v1',
+    score_version TEXT NOT NULL DEFAULT 'skillguard-score-v2',
     started_at TEXT,
     finished_at TEXT,
     report_json TEXT NOT NULL,
@@ -453,7 +455,7 @@ class SQLiteStore:
             payload["audit_id"] = audit_id
             payload["skill_id"] = skill_id
             payload["content_sha256"] = content_hash
-            db.execute("INSERT INTO audit_reports(audit_id,skill_id,content_sha256,status,risk_score,risk_level,verdict,score_version,started_at,finished_at,report_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(audit_id) DO UPDATE SET status=excluded.status,risk_score=excluded.risk_score,risk_level=excluded.risk_level,verdict=excluded.verdict,score_version=excluded.score_version,started_at=excluded.started_at,finished_at=excluded.finished_at,report_json=excluded.report_json", (audit_id, skill_id, content_hash, str(report.get("status", "complete")), risk_score, str(report.get("risk_level", "unknown")), str(report.get("verdict", "incomplete")), str(report.get("score_version", "skillguard-score-v1")), report.get("started_at"), report.get("finished_at"), _json(payload), now))
+            db.execute("INSERT INTO audit_reports(audit_id,skill_id,content_sha256,status,risk_score,risk_level,verdict,score_version,started_at,finished_at,report_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(audit_id) DO UPDATE SET status=excluded.status,risk_score=excluded.risk_score,risk_level=excluded.risk_level,verdict=excluded.verdict,score_version=excluded.score_version,started_at=excluded.started_at,finished_at=excluded.finished_at,report_json=excluded.report_json", (audit_id, skill_id, content_hash, str(report.get("status", "complete")), risk_score, str(report.get("risk_level", "unknown")), str(report.get("verdict", "incomplete")), str(report.get("score_version", SCORE_VERSION)), report.get("started_at"), report.get("finished_at"), _json(payload), now))
             db.execute("DELETE FROM audit_findings WHERE audit_id = ?", (audit_id,))
             for finding in report.get("findings", []) or []:
                 evidence = finding.get("evidence", {})

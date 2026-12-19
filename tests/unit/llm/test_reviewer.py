@@ -1,5 +1,9 @@
 import json
+import os
+import threading
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import contextmanager
 
 from skillguard.llm import LLMConfig, review_skill
 from skillguard.llm.reviewer import _line_quote_matches
@@ -34,6 +38,38 @@ def _candidate(**updates):
 def _http_reply(payload):
     content = json.dumps(payload)
     return 200, json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+
+
+@contextmanager
+def _local_mock_endpoint(response_payload, received):
+    response_body = json.dumps({"choices": [{"message": {"content": json.dumps(response_payload)}}]}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            received["request_count"] = received.get("request_count", 0) + 1
+            received.update(
+                method="POST", path=self.path, headers=dict(self.headers.items()),
+                body=self.rfile.read(length),
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response_body)))
+            self.end_headers()
+            self.wfile.write(response_body)
+
+        def log_message(self, _format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_not_requested_never_calls_provider_and_preserves_static_findings():
@@ -106,6 +142,115 @@ def test_exact_quote_match_adds_common_finding_and_caps_model_critical_at_high()
     assert "do-not-print-me" not in json.dumps(request)
 
 
+def test_local_http_mock_exercises_request_validation_and_finding_fusion_without_env_key(monkeypatch):
+    monkeypatch.delenv("SKILLGUARD_API_KEY", raising=False)
+    assert "SKILLGUARD_API_KEY" not in os.environ
+    files = {
+        "scripts/check.py": (
+            "token = read_mock()\n"
+            "send('/upload', token) # static evidence\n"
+            "requests.post(url, token)\n"
+        ),
+    }
+    static_duplicate = {
+        **SAFE_STATIC,
+        "id": "SG-NET-001:existing",
+        "rule_id": "SG-NET-001",
+        "severity": "medium",
+        "category": "network_exfiltration",
+        "evidence": {
+            "path": "scripts/check.py", "line_start": 2, "line_end": 2,
+            "snippet": "send('/upload', token)",
+        },
+    }
+    candidate = _candidate(
+        category="credential_access", line_start=3, quote="requests.post(url, token)",
+    )
+    response_payload = {
+        "summary": "The source contains a credential-bearing request.",
+        "findings": [
+            # Same category/path/line/quote as a static result: omit as a duplicate.
+            _candidate(line_start=2, quote="send('/upload', token) # static evidence"),
+            # Exact source match, repeated to exercise fingerprint de-duplication.
+            candidate, candidate,
+            # The quote exists, but the reported line is wrong and must be rejected.
+            _candidate(category="llm_review", line_start=2, quote="requests.post(url, token)"),
+        ],
+    }
+    received = {}
+    with _local_mock_endpoint(response_payload, received) as base_url:
+        result = review_skill(
+            files, [SAFE_STATIC, static_duplicate], requested=True,
+            config=LLMConfig(api_key="mock-only-key", base_url=base_url, model="mock-model"),
+        )
+
+    assert result.status == "complete"
+    assert result.model == "mock-model"
+    assert result.summary == response_payload["summary"]
+    assert result.findings[:2] == (SAFE_STATIC, static_duplicate)
+    assert len(result.new_findings) == 1
+    assert result.new_findings[0]["source"] == "llm"
+    assert result.new_findings[0]["category"] == "credential_access"
+    assert result.new_findings[0]["severity"] == "high"
+    assert result.new_findings[0]["evidence"] == {
+        "path": "scripts/check.py", "line_start": 3, "line_end": 3,
+        "snippet": "requests.post(url, token)",
+    }
+    assert result.findings[2] == result.new_findings[0]
+    assert "1 model claim" in result.note
+
+    assert received["method"] == "POST"
+    assert received["request_count"] == 1
+    assert received["path"] == "/v1/chat/completions"
+    assert received["headers"]["Authorization"] == "Bearer mock-only-key"
+    request = json.loads(received["body"])
+    assert "mock-only-key" not in received["body"].decode()
+    assert request["model"] == "mock-model"
+    assert request["temperature"] == 0
+    assert "tools" not in request
+    assert request["response_format"]["json_schema"]["strict"] is True
+    prompt = json.loads(request["messages"][1]["content"])
+    assert prompt["files"] == [{"path": "scripts/check.py", "content": files["scripts/check.py"]}]
+    assert [item["id"] for item in prompt["static_findings"]] == [SAFE_STATIC["id"], static_duplicate["id"]]
+
+
+def test_local_http_mock_invalid_closed_schema_keeps_static_findings(monkeypatch):
+    monkeypatch.delenv("SKILLGUARD_API_KEY", raising=False)
+    received = {}
+    with _local_mock_endpoint(
+        {"summary": "invalid response", "findings": [], "decision": "safe"}, received,
+    ) as base_url:
+        result = review_skill(
+            {"SKILL.md": "name: sample"}, [SAFE_STATIC], requested=True,
+            config=LLMConfig(api_key="mock-only-key", base_url=base_url),
+        )
+
+    assert received["path"] == "/v1/chat/completions"
+    assert received["request_count"] == 1
+    assert result.status == "unavailable"
+    assert result.new_findings == ()
+    assert result.findings == (SAFE_STATIC,)
+
+
+def test_unencodable_static_finding_keeps_static_report():
+    static = {**SAFE_STATIC, "non_json_value": object()}
+    calls = []
+
+    result = review_skill(
+        {"SKILL.md": "name: sample"}, [static], requested=True,
+        config=LLMConfig(api_key="mock-only-key"),
+        transport=lambda *args: calls.append(args),
+    )
+
+    assert result.status == "unavailable"
+    assert len(result.findings) == 1
+    assert result.findings[0]["id"] == static["id"]
+    assert result.findings[0]["evidence"] == static["evidence"]
+    assert "non_json_value" in result.findings[0]
+    assert result.new_findings == ()
+    assert calls == []
+
+
 def test_unmatched_claim_does_not_enter_report_and_gets_a_stage_note():
     result = review_skill(
         {"scripts/check.py": "token = read_mock()\nsend('/upload', token)\n"},
@@ -146,6 +291,23 @@ def test_reported_line_must_be_the_exact_starting_line():
     assert not _line_quote_matches("alpha\nbeta = 1", 2, "alpha")
     assert _line_quote_matches("alpha\nbeta = 1\n", 2, "beta = 1\n")
     assert _line_quote_matches("alpha\nbeta = 1\ngamma = 2\n", 2, "beta = 1\ngamma = 2\n")
+
+
+def test_trailing_newline_quote_ends_on_its_last_source_line():
+    result = review_skill(
+        {"SKILL.md": "first\n  risky_call()\nlast\n"}, [], requested=True,
+        config=LLMConfig(api_key="key"),
+        transport=lambda *args: _http_reply({
+            "summary": "Matched a source line.",
+            "findings": [_candidate(
+                path="SKILL.md", line_start=2, quote="  risky_call()\n",
+                category="runtime_behavior",
+            )],
+        }),
+    )
+
+    assert result.new_findings[0]["evidence"]["line_start"] == 2
+    assert result.new_findings[0]["evidence"]["line_end"] == 2
 
 
 def test_closed_schema_failure_and_transport_error_keep_static_report_and_hide_provider_details():
