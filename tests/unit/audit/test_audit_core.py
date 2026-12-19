@@ -280,7 +280,7 @@ def test_score_thresholds_follow_the_published_versioned_bands():
 
     def finding(index: int, severity: Severity) -> Finding:
         return Finding(
-            id=str(index), rule_id="test", source="static", severity=severity,
+            id=str(index), rule_id=f"test-{index}", source="static", severity=severity,
             category=RiskCategory.SHELL_COMMAND, title="test", why_it_matters="test",
             remediation="test", evidence=Evidence("x", 1, 1, "x"), fingerprint=f"fp-{index}",
         )
@@ -288,6 +288,8 @@ def test_score_thresholds_follow_the_published_versioned_bands():
     coverage = Coverage(1, 1)
     assert score_findings([finding(1, Severity.LOW)], coverage).level is RiskLevel.LOW
     assert score_findings([finding(i, Severity.LOW) for i in range(4)], coverage).level is RiskLevel.MODERATE
+    # Distinct rule IDs exercise the published severity bands independently
+    # from score-v2's per-rule contribution cap.
     assert score_findings([finding(i, Severity.MEDIUM) for i in range(4)], coverage).level is RiskLevel.HIGH
     assert score_findings([finding(i, Severity.HIGH) for i in range(3)], coverage).level is RiskLevel.CRITICAL
     assert score_findings([finding(i, Severity.CRITICAL) for i in range(4)], coverage).score == 100
