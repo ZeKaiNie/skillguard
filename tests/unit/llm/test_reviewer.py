@@ -47,6 +47,7 @@ def _local_mock_endpoint(response_payload, received):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
+            received["request_count"] = received.get("request_count", 0) + 1
             received.update(
                 method="POST", path=self.path, headers=dict(self.headers.items()),
                 body=self.rfile.read(length),
@@ -199,9 +200,11 @@ def test_local_http_mock_exercises_request_validation_and_finding_fusion_without
     assert "1 model claim" in result.note
 
     assert received["method"] == "POST"
+    assert received["request_count"] == 1
     assert received["path"] == "/v1/chat/completions"
     assert received["headers"]["Authorization"] == "Bearer mock-only-key"
     request = json.loads(received["body"])
+    assert "mock-only-key" not in received["body"].decode()
     assert request["model"] == "mock-model"
     assert request["temperature"] == 0
     assert "tools" not in request
@@ -223,6 +226,7 @@ def test_local_http_mock_invalid_closed_schema_keeps_static_findings(monkeypatch
         )
 
     assert received["path"] == "/v1/chat/completions"
+    assert received["request_count"] == 1
     assert result.status == "unavailable"
     assert result.new_findings == ()
     assert result.findings == (SAFE_STATIC,)
