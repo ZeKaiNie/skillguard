@@ -146,8 +146,19 @@ def _credential(line: str, _number: int, _lines: tuple[str, ...], _meta: SkillMe
 
     assignment = _SECRET_ASSIGNMENT.search(line)
     has_env_read = _ENV_SOURCE.search(line) or re.search(r"(?i)\b(?:os\.)?getenv\s*\(", line)
-    if assignment and not has_env_read and _SECRET_NAME.search(assignment.group("name")):
-        return assignment.group(0).strip()
+    if assignment and not has_env_read:
+        name = assignment.group("name")
+        # Bare lowercase names such as ``key=`` in a sort lambda or
+        # ``token=`` holding a caller supplied value are common programming
+        # vocabulary. Require an explicit secret-shaped identifier here;
+        # direct environment reads above still use the full name matcher.
+        secret_shaped = (
+            name.isupper()
+            or "_" in name
+            or name.lower() in {"secret", "password", "passwd", "credential", "credentials"}
+        )
+        if secret_shaped and _SECRET_NAME.search(name):
+            return assignment.group(0).strip()
 
     for variable in _SECRET_SHELL_REF.finditer(line):
         name = variable.group("braced") or variable.group("plain")
