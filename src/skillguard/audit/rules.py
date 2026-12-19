@@ -39,7 +39,7 @@ _CREDENTIAL_FILE = re.compile(
 )
 _ENV_SOURCE = re.compile(r"(?i)\b(?:os\.environ|process\.env)\b")
 _SECRET_NAME = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9])(?:key|token|secret|password|passwd|pwd|credential|credentials)(?![A-Za-z0-9])|"
+    r"(?i)(?:(?<![A-Za-z0-9])(?:key|token|secret|password|passwd|credential|credentials)(?![A-Za-z0-9])|"
     r"(?:api|access|private|client|auth|sign(?:ing)?|encrypt(?:ion)?)[_-]?(?:key|token|secret)|"
     r"(?:key|token|secret)[_-]?(?:file|path))"
 )
@@ -73,7 +73,7 @@ _WHOLE_ENV_REASON = (
 _FILE_READ_ACCESS = re.compile(
     r"(?i)(?:\bopen\s*\(\s*[^,)\n]+(?:,\s*['\"]r[^'\"]*['\"])?\s*\)|"
     r"\b(?:read_text|read_bytes|readfile(?:sync)?|cat|head|tail|less|more|source|load_dotenv|dotenv_values)\b|"
-    r"\b(?:fs\.)?readfilesync\s*\(|<\s*['\"]?)"
+    r"\b(?:fs\.)?readfilesync\s*\()"
 )
 _FILE_ACCESS = re.compile(
     r"(?i)(?:\b(?:open|read_text|read_bytes|readfile(?:sync)?|write_text|write_bytes|writefile(?:sync)?|"
@@ -203,6 +203,10 @@ def _file_scope(line: str, _number: int, _lines: tuple[str, ...], _meta: SkillMe
 
 
 def _obfuscation(line: str, _number: int, _lines: tuple[str, ...], _meta: SkillMetadata) -> str | None:
+    # UTF-8 BOMs are a normal encoding marker in XML and other generated
+    # assets, not an attempt to hide executable content.
+    if line.startswith("\ufeff"):
+        line = line[1:]
     if _DECODE_MARKER.search(line) and _EXEC_MARKER.search(line):
         return line.strip()
     return _match(_ZERO_WIDTH, line)
