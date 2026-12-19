@@ -34,8 +34,7 @@ _SHELL_EXEC = re.compile(r"(?i)(?:\beval\s+\$|\bexec\s+\$\(|\b(?:curl|wget)\b[^\
 _NETWORK = re.compile(r"(?i)(?:\bcurl\b|\bwget\b|\brequests\.(?:post|put)\s*\(|\bhttpx\.(?:post|put)\s*\(|\bfetch\s*\(|\burllib\.request\.urlopen\s*\()")
 _SENSITIVE = re.compile(r"(?i)(?:\bos\.environ|\bgetenv\s*\(|\.aws/credentials|\.ssh/(?:id_rsa|id_ed25519)|\.npmrc|\.pypirc|\bapi[_-]?key\b|\bsecret[_-]?key\b|\bpassword\b|\bcredential|\.env\b|id_rsa)")
 _CREDENTIAL_FILE = re.compile(
-    r"(?i)(?<![\w.-])(?:~?/\.aws/credentials|~?/\.ssh/(?:id_rsa|id_ed25519)|"
-    r"~?/\.npmrc|~?/\.pypirc|(?:^|/)\.env(?:[.][\w-]+)?)(?![\w.-])"
+    r'''(?i)(?:~?/(?:[^'"\s)]*/)?(?:\.aws/credentials|\.ssh/(?:id_rsa|id_ed25519)|\.npmrc|\.pypirc|\.env(?:[.][\w-]*)?)|(?<![\w.-])(?:\.aws/credentials|\.ssh/(?:id_rsa|id_ed25519)|\.npmrc|\.pypirc|\.env(?:[.][\w-]*)?))(?![\w.-])'''
 )
 _ENV_SOURCE = re.compile(r"(?i)\b(?:os\.environ|process\.env)\b")
 _SECRET_NAME = re.compile(
@@ -59,12 +58,12 @@ _SECRET_ASSIGNMENT = re.compile(
 _SECRET_SHELL_REF = re.compile(r"(?i)\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<plain>[A-Za-z_][A-Za-z0-9_]*))")
 _WHOLE_ENV_COPY = re.compile(
     r"(?i)(?:\bos\.environ\s*(?:\.copy\s*\(|\.items\s*\(|\.keys\s*\(|\.values\s*\()|"
-    r"\bdict\s*\(\s*(?:os\.environ|process\.env)|\bObject\.entries\s*\(\s*process\.env|"
-    r"\.\.\.\s*process\.env|\benv\s*[:=]\s*(?:dict\s*\(\s*)?(?:os\.environ|process\.env))"
+    r"\bdict\s*\(\s*(?:os\.environ|process\.env)(?![\w.]|\s*\[)|\bObject\.entries\s*\(\s*process\.env(?![\w.]|\s*\[)|"
+    r"\.\.\.\s*process\.env(?![\w.]|\s*\[)|\benv\s*[:=]\s*(?:dict\s*\(\s*)?(?:os\.environ|process\.env)(?![\w.]|\s*\[))"
 )
 _WHOLE_ENV_FORWARD = re.compile(
-    r"(?i)(?:\b(?:subprocess\.(?:run|popen|call)|spawn|execfile|fork)\s*\([^\n]{0,500}\benv\s*[:=]|"
-    r"\benv\s*[:=][^\n]{0,300}\b(?:subprocess|spawn|execfile|fork)\b)"
+    r"(?i)(?:\b(?:subprocess\.(?:run|popen|call)|spawn|execfile|fork)\s*\([^\n]{0,500}\benv\s*[:=]\s*(?:dict\s*\(\s*)?(?:os\.environ|process\.env)(?![\w.]|\s*\[)|"
+    r"\benv\s*[:=]\s*(?:dict\s*\(\s*)?(?:os\.environ|process\.env)(?![\w.]|\s*\[)[^\n]{0,300}\b(?:subprocess|spawn|execfile|fork)\b)"
 )
 _WHOLE_ENV_MARKER = "complete environment copied or forwarded"
 _WHOLE_ENV_REASON = (
@@ -345,12 +344,13 @@ def _context_adjusted_severity(
         # level. Dependency-install examples receive the same treatment because
         # they document setup rather than an SKILL.md instruction.
         lowered = snippet.lower()
+        illustrative_key = bool(re.search(r"\b(?:example|your|dummy|fake|test)[_-]?api[_-]?key\b", lowered))
+        illustrative_bearer = "authorization" in lowered and "bearer" in lowered and "${" in lowered
         if rule_id == "SG-CRED-001" and (
-            "example_" in lowered
-            or "your_api_key" in lowered
+            illustrative_key
             or "your-token" in lowered
             or "placeholder" in lowered
-            or "api_key" in lowered
+            or illustrative_bearer
         ):
             adjusted = _SEVERITY_DOWNGRADE[_SEVERITY_DOWNGRADE[adjusted]]
         elif rule_id == "SG-SUPPLY-001":

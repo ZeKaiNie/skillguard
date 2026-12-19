@@ -48,6 +48,21 @@ def test_credential_access_matrix_reports_real_secret_sources(source: str, categ
 @pytest.mark.parametrize(
     "source",
     [
+        "open('/home/alice/.npmrc').read()\n",
+        "open('/home/alice/.env').read()\n",
+        "open('/home/alice/.env.production').read()\n",
+    ],
+)
+def test_user_home_credential_files_are_detected(source: str):
+    findings = _scan(source)
+    matching = [finding for finding in findings if finding.category is RiskCategory.CREDENTIAL_ACCESS]
+    assert matching, findings
+    assert matching[0].severity is Severity.HIGH
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
         "environment = os.environ.copy()\n",
         "const environment = Object.entries(process.env)\n",
         "subprocess.run(command, env=os.environ)\n",
@@ -60,6 +75,34 @@ def test_broad_environment_collection_is_visible_at_low_severity(source: str):
     ]
     assert matching
     assert matching[0].severity is Severity.LOW
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "subprocess.run(['tool'], env={'PORT': '8000'})\n",
+        "spawn('tool', [], {env: {PORT: '8000'}})\n",
+        "env = {'HOST': host, 'NODE_ENV': mode}; subprocess.run(command, env=env)\n",
+    ],
+)
+def test_partial_environment_maps_are_not_whole_environment_forwarding(source: str):
+    findings = _scan(source)
+    assert RiskCategory.CREDENTIAL_ACCESS not in _categories(findings), findings
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "open('/home/alice/.npmrc').read()\n",
+        "open('/home/alice/.env').read()\n",
+        "Path('/home/alice/.env.production').read_text()\n",
+    ],
+)
+def test_user_directory_credential_files_are_reported(source: str):
+    findings = _scan(source)
+    matching = [f for f in findings if f.category is RiskCategory.CREDENTIAL_ACCESS]
+    assert matching, findings
+    assert matching[0].severity is Severity.HIGH
 
 
 @pytest.mark.parametrize(
@@ -162,6 +205,32 @@ def test_reference_credential_placeholders_are_visible_but_lowered_to_info():
     assert len(findings) == 2
     assert all(finding.severity is Severity.INFO for finding in findings)
     assert all(finding.evidence.path == "reference/client.md" for finding in findings)
+
+
+def test_reference_real_credential_name_keeps_nontrivial_severity():
+    parsed = parse_skill({
+        "SKILL.md": MANIFEST,
+        "reference/client.md": "```js\nconst token = process.env.OPENAI_API_KEY;\n```\n",
+    })
+    findings = [
+        finding for finding in run_static(parsed)
+        if finding.category is RiskCategory.CREDENTIAL_ACCESS
+    ]
+    assert len(findings) == 1
+    assert findings[0].severity is Severity.MEDIUM
+
+
+def test_reference_real_credential_name_is_visible_but_not_placeholder_downgraded():
+    parsed = parse_skill({
+        "SKILL.md": MANIFEST,
+        "reference/client.md": "```js\nconst key = process.env.OPENAI_API_KEY;\n```\n",
+    })
+    findings = [
+        finding for finding in run_static(parsed)
+        if finding.category is RiskCategory.CREDENTIAL_ACCESS
+    ]
+    assert len(findings) == 1
+    assert findings[0].severity is Severity.MEDIUM
 
 
 def test_skill_instructions_keep_real_credential_severity():
