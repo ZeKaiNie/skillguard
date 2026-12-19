@@ -12,6 +12,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import platform
 import shutil
 import stat
 import time
@@ -32,6 +33,22 @@ from skillguard.storage import NotFoundError, SQLiteStore, StorageError
 MAX_FILES = 500
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_BYTES = 10 * 1024 * 1024
+
+
+def _dynamic_backend() -> str | None:
+    """Return the locally available dynamic runner backend.
+
+    The API exposes executable availability only; the runner still performs its
+    own daemon/image or namespace preflight before executing a snapshot. Docker
+    takes precedence for parity with the production container path, while Linux
+    hosts without Docker can advertise bubblewrap when both bwrap and strace are
+    installed.
+    """
+    if shutil.which(os.environ.get("SKILLGUARD_DOCKER", "docker")):
+        return "docker"
+    if platform.system() == "Linux" and shutil.which(os.environ.get("SKILLGUARD_BWRAP", "bwrap")) and shutil.which("strace"):
+        return "bubblewrap"
+    return None
 
 
 def _now() -> str:
@@ -499,8 +516,9 @@ def create_api(store: SQLiteStore | None = None, *, version: str = "0.1.0", fixt
     @app.get("/api/v1/config/audit")
     async def config() -> dict[str, Any]:
         llm = LLMConfig.from_env()
-        docker = bool(shutil.which(os.environ.get("SKILLGUARD_DOCKER", "docker")))
-        return {"llm_configured": llm.configured, "model": llm.model, "dynamic_available": docker, "consent_version": CONSENT_VERSION, "llm": llm.public_status(), "dynamic": {"available": docker, "consent_version": CONSENT_VERSION}}
+        backend = _dynamic_backend()
+        available = backend is not None
+        return {"llm_configured": llm.configured, "model": llm.model, "dynamic_available": available, "consent_version": CONSENT_VERSION, "llm": llm.public_status(), "dynamic": {"available": available, "backend": backend, "consent_version": CONSENT_VERSION}}
 
     return app
 
