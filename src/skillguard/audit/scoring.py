@@ -9,7 +9,7 @@ from typing import Any
 from .models import AuditReport, AuditStatus, Coverage, Finding, ParsedSkill, RiskLevel, Stage
 
 SCORE_VERSION = "skillguard-score-v2"
-_POINTS = {"critical": 40, "high": 25, "medium": 12, "low": 5, "info": 1}
+_POINTS = {"critical": 40, "high": 30, "medium": 12, "low": 5, "info": 1}
 _SEVERITY_ORDER = {name: index for index, name in enumerate(("info", "low", "medium", "high", "critical"))}
 # A noisy rule may retain every evidence row in the report, but its contribution
 # to the posture score is bounded.  This keeps repeated instances reviewable
@@ -78,10 +78,9 @@ def _points_for_rule(findings: Iterable[Finding]) -> dict[str, int]:
     """Allocate at most ``RULE_POINT_CAP`` points to one rule.
 
     Findings are already fingerprint-deduplicated before this helper runs.
-    Higher severities are selected first.  If the final finding would cross the
-    cap, only the remaining points are allocated to that severity.  The
-    evidence remains available in the report even when a repeated finding
-    contributes no additional score.
+    Higher severities are selected first; a finding contributes only when its
+    whole point value fits below the cap.  The evidence remains available in
+    the report even when a repeated finding contributes no additional score.
     """
     selected = {severity: 0 for severity in _POINTS}
     total = 0
@@ -97,11 +96,10 @@ def _points_for_rule(findings: Iterable[Finding]) -> dict[str, int]:
     for finding in ordered:
         severity = finding.severity.value
         points = _POINTS.get(severity)
-        if points is None or total >= RULE_POINT_CAP:
+        if points is None or total + points > RULE_POINT_CAP:
             continue
-        contribution = min(points, RULE_POINT_CAP - total)
-        selected[severity] += contribution
-        total += contribution
+        selected[severity] += points
+        total += points
         if total == RULE_POINT_CAP:
             break
     return selected

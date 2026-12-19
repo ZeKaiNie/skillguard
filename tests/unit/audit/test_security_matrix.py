@@ -201,10 +201,10 @@ def _finding(
         ([Severity.INFO], 1, RiskLevel.LOW),
         ([Severity.MEDIUM, Severity.LOW, Severity.INFO, Severity.INFO], 19, RiskLevel.LOW),
         ([Severity.MEDIUM, Severity.LOW, Severity.INFO, Severity.INFO, Severity.INFO], 20, RiskLevel.MODERATE),
-        ([Severity.HIGH, Severity.MEDIUM, Severity.INFO, Severity.INFO], 39, RiskLevel.MODERATE),
+        ([Severity.HIGH, Severity.MEDIUM, Severity.INFO, Severity.INFO], 44, RiskLevel.HIGH),
         ([Severity.CRITICAL], 40, RiskLevel.HIGH),
-        ([Severity.CRITICAL, Severity.HIGH, Severity.INFO, Severity.INFO, Severity.INFO, Severity.INFO], 69, RiskLevel.HIGH),
-        ([Severity.CRITICAL, Severity.HIGH, Severity.LOW], 70, RiskLevel.CRITICAL),
+        ([Severity.CRITICAL, Severity.HIGH, Severity.INFO, Severity.INFO, Severity.INFO, Severity.INFO], 74, RiskLevel.CRITICAL),
+        ([Severity.CRITICAL, Severity.HIGH, Severity.LOW], 75, RiskLevel.CRITICAL),
         ([Severity.CRITICAL, Severity.CRITICAL, Severity.CRITICAL], 100, RiskLevel.CRITICAL),
     ],
 )
@@ -236,15 +236,15 @@ def test_score_matrix_caps_each_rule_and_allocates_capped_points_by_severity():
         _finding(4, Severity.MEDIUM, rule_id="SG-MATRIX-OTHER"),
     ]
     result = score_findings(findings, Coverage(1, 1))
-    assert result.score == 77  # 40 from the capped rule, plus 25 + 12 from the second rule.
+    assert result.score == 70  # 40 from the capped rule, plus 30 from the second rule.
     assert result.unique_findings == 4
     assert dict(result.points_by_severity) == {
-        "critical": 40, "high": 25, "medium": 12, "low": 0, "info": 0,
+        "critical": 40, "high": 30, "medium": 0, "low": 0, "info": 0,
     }
     assert sum(result.points_by_severity.values()) == result.score
 
 
-def test_score_matrix_uses_remaining_cap_for_repeated_high_findings():
+def test_score_matrix_keeps_whole_finding_cap_for_repeated_high_findings():
     result = score_findings(
         [
             _finding(1, Severity.HIGH, rule_id="SG-MATRIX-REPEATED-HIGH"),
@@ -252,8 +252,8 @@ def test_score_matrix_uses_remaining_cap_for_repeated_high_findings():
         ],
         Coverage(1, 1),
     )
-    assert result.score == 40
-    assert dict(result.points_by_severity)["high"] == 40
+    assert result.score == 30
+    assert dict(result.points_by_severity)["high"] == 30
 
 
 def test_builtin_risky_examples_remain_critical_after_rule_caps():
@@ -266,7 +266,7 @@ def test_builtin_risky_examples_remain_critical_after_rule_caps():
 
 def test_score_matrix_preserves_findings_when_coverage_is_incomplete():
     result = score_findings([_finding(1, Severity.HIGH)], Coverage(2, 1, 1))
-    assert result.score == 25
+    assert result.score == 30
     assert result.level is RiskLevel.MODERATE
     assert result.incomplete is True
 
