@@ -23,7 +23,7 @@ were not run. Do not mark an optional stage as passed because it was unavailable
 
 - Score version reported by the audit: [skillguard-score-v2]
 - Formula/version behavior verified against: [test names, fixtures, or report IDs]
-- Score-v2 formula: [deduplicate by finding fingerprint; 40/25/12/5/1 points for critical/high/medium/low/info; cap each rule's total contribution at 40; sum and clamp at 100]
+- Score-v2 formula: [deduplicate by finding fingerprint; 40/30/12/5/1 points for critical/high/medium/low/info; cap each rule's total contribution at 40; sum and clamp at 100]
 - Example inputs and results: [unique findings, per-rule aggregation, score, level]
 - Duplicate-fingerprint behavior: [observed result]
 - Coverage-incomplete behavior: [observed report status, score, level, verdict]
